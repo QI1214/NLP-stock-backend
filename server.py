@@ -1,4 +1,4 @@
-"""Small, dependency-free mock stock API for the demo dashboard."""
+"""Dependency-free StockLens API with mock quotes and live A-share research feeds."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime
 from urllib.parse import urlparse, unquote, parse_qs
@@ -7,6 +7,9 @@ import math
 import random
 import re
 import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from intel import ingest as ingest_intel, list_items as list_intel, lookup_a_share
 
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8000"))
@@ -70,15 +73,26 @@ def stock_data(code):
     code = code.strip().upper()
     if code == "0700.HK": code = "00700.HK"
     code = {"600519":"600519.SS", "300750":"300750.SZ", "601318":"601318.SS", "000333":"000333.SZ", "00700":"00700.HK", "09988":"09988.HK", "00941":"00941.HK"}.get(code, code)
+    dynamic = None
     if code not in STOCKS:
         candidates = [symbol for symbol in STOCKS if symbol.split(".")[0] == code]
         if len(candidates) == 1: code = candidates[0]
     if code not in STOCKS:
-        raise KeyError(code)
-    name, cn, price, change, exchange = STOCKS[code]
+        try: dynamic = lookup_a_share(code)
+        except Exception: dynamic = None
+        if not dynamic:
+            raise KeyError(code)
+        code = dynamic["code"] + (".SS" if dynamic["exchange"] == "SSE" else ".SZ")
+        name = cn = dynamic["name"]
+        exchange = dynamic["exchange"]
+        seed = sum(ord(c) for c in code)
+        price = round(5 + (seed % 50000) / 100, 2)
+        change = ((seed % 901) - 450) / 10000
+    else:
+        name, cn, price, change, exchange = STOCKS[code]
     market = market_for(code, exchange)
     currency = {"US": "USD", "CN": "CNY", "HK": "HKD"}[market]
-    industry = "科技" if code in ("AAPL", "NVDA", "MSFT", "GOOGL", "META", "TSLA", "300750.SZ", "00700.HK", "09988.HK") else "金融" if code in ("JPM", "601318.SS") else "消费"
+    industry = "科技" if code in ("AAPL", "NVDA", "MSFT", "GOOGL", "META", "TSLA", "300750.SZ", "00700.HK", "09988.HK") else "金融" if code in ("JPM", "601318.SS") else "消费" if not dynamic else "A股"
     rng = random.Random(sum(ord(c) for c in code))
     points, value = [], 100.0
     for i in range(48):
@@ -139,7 +153,12 @@ class Handler(BaseHTTPRequestHandler):
         path = unquote(parsed.path)
         query = parse_qs(parsed.query)
         if path == "/api/health":
-            return self.send_json({"status": "ok", "service": "mock-stock-api"})
+            return self.send_json({"status": "ok", "service": "stocklens-api"})
+        if path == "/api/intel":
+            try:
+                return self.send_json(list_intel(query.get("query", [""])[0], query.get("source", ["all"])[0], query.get("sort", ["time"])[0]))
+            except Exception as exc:
+                return self.send_json({"error": {"code": "INTEL_READ_FAILED", "message": str(exc)}}, 500)
         if path == "/api/v1/markets":
             return self.send_json({"items": [{"id":"US","name":"美股","currency":"USD"},{"id":"CN","name":"A股","currency":"CNY"},{"id":"HK","name":"港股","currency":"HKD"}],"mock":True})
         if path.startswith("/api/v1/markets/") and path.endswith("/overview"):
@@ -150,6 +169,12 @@ class Handler(BaseHTTPRequestHandler):
             q = query.get("q", [""])[0].strip().lower()
             market = query.get("market", ["ALL"])[0].upper()
             results = [s for s in all_stocks() if (market == "ALL" or s["market"] == market) and (not q or q in s["symbol"].lower() or q in s["name"].lower() or q in s["name_zh"].lower())]
+            if q and not results and market in ("ALL", "CN"):
+                try:
+                    dynamic = stock_data(q)
+                    if dynamic["market"] == "CN": results = [dynamic]
+                except KeyError:
+                    pass
             return self.send_json({"items":results,"total":len(results),"mock":True})
         stock_match = re.fullmatch(r"/api/v1/stocks/([^/]+)(?:/(quote|history|financials))?", path)
         if stock_match and stock_match.group(1) != "screener":
@@ -188,10 +213,21 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"error": "Not found", "hint": "/api/stock/AAPL"}, 404)
 
     def do_POST(self):
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
         length = int(self.headers.get("Content-Length", "0"))
         try: body = json.loads(self.rfile.read(length) or b"{}")
         except json.JSONDecodeError: return self.send_json({"error":{"code":"INVALID_JSON","message":"请求格式错误"}},400)
+        if not isinstance(body, dict):
+            return self.send_json({"error":{"code":"INVALID_BODY","message":"请求正文必须是 JSON 对象"}},400)
+        if path == "/api/intel/fetch":
+            query = str(body.get("query", "")).strip()[:80]
+            if not query:
+                return self.send_json({"error":{"code":"EMPTY_QUERY","message":"请输入 A 股代码或关键词"}},400)
+            try:
+                return self.send_json(ingest_intel(query))
+            except Exception as exc:
+                return self.send_json({"error":{"code":"INTEL_FETCH_FAILED","message":f"公告数据源暂不可用：{exc}"}},502)
         if path == "/api/v1/research/chat":
             symbol = str(body.get("symbol", ""))
             question = str(body.get("question", ""))[:500]

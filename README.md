@@ -1,6 +1,6 @@
 # StockLens Backend
 
-Python 标准库 HTTP API，提供跨市场 Mock 行情、搜索、对比及研究问答。无需安装第三方依赖。
+Python 标准库 HTTP API，提供跨市场 Mock 行情、搜索、对比及研究问答。股票探索支持通过东方财富实时解析静态样本以外的 A 股代码和公司名（行情字段仍为 Mock）。场外信息聚合上市公司公告、财经新闻和券商研报，来源为东方财富与巨潮资讯，结果存入 SQLite。无需安装第三方依赖。
 
 ## 本地启动
 
@@ -9,6 +9,8 @@ python server.py
 ```
 
 健康检查：http://127.0.0.1:8000/api/health 。
+
+资讯接口：`POST /api/intel/fetch`，JSON body 为 `{"query":"600519"}`；读取接口：`GET /api/intel?query=600519&sort=relevance`。支持 `time`、`relevance` 和 `hot`；热度为发布时间、来源和数据中可用互动量的估算，不代表平台真实热度。数据默认保存在 `backend/stock_intel.sqlite3`。
 
 ## Railway 部署
 
