@@ -10,9 +10,9 @@ python server.py
 
 健康检查：http://127.0.0.1:8000/api/health 。
 
-资讯接口：`POST /api/intel/fetch`，JSON body 为 `{"query":"600519"}`；读取接口：`GET /api/intel?query=600519&sort=relevance`。支持 `time`、`relevance` 和 `hot`；热度为发布时间、来源和数据中可用互动量的估算，不代表平台真实热度。数据默认保存在 `backend/stock_intel.sqlite3`。
+资讯接口：`POST /api/intel/fetch`，JSON body 为 `{"query":"600519"}`；读取接口：`GET /api/intel?query=600519&sort=relevance`。支持 `time`、`relevance` 和 `hot`；热度为发布时间、来源和数据中可用互动量的估算，不代表平台真实热度。数据默认保存在本目录的 `stock_intel.sqlite3`（Docker 中为 `/app/stock_intel.sqlite3`）。
 
-服务启动后会在后台每 5 分钟自动抓取 `600519` 和 `300750` 的资讯。可通过 `STOCKLENS_AUTO_FETCH_INTERVAL` 设置间隔秒数（最短 60 秒），通过逗号分隔的 `STOCKLENS_AUTO_FETCH_QUERIES` 设置抓取代码/关键词；设为空字符串可关闭。`GET /api/intel/scheduler` 可查看配置和最近一次任务结果。定时任务仅在主服务进程启动，不会在测试导入或多 worker 初始化时启动。
+服务启动后会在后台按默认 300 秒（5 分钟）间隔抓取 `600519` 和 `300750` 的资讯；首次任务在服务启动约 5 分钟后执行。可通过 `STOCKLENS_AUTO_FETCH_INTERVAL` 设置间隔秒数（最短 60 秒），通过逗号分隔的 `STOCKLENS_AUTO_FETCH_QUERIES` 设置抓取代码/关键词；设为空字符串可关闭。`GET /api/intel/scheduler` 可查看配置和最近一次任务结果。定时任务仅在主服务进程启动，不会在测试导入或多 worker 初始化时启动。
 
 ## Railway 部署
 
