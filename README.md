@@ -14,8 +14,6 @@ python server.py
 
 服务启动后会在后台每 5 分钟自动抓取 `600519` 和 `300750` 的资讯。可通过 `STOCKLENS_AUTO_FETCH_INTERVAL` 设置间隔秒数（最短 60 秒），通过逗号分隔的 `STOCKLENS_AUTO_FETCH_QUERIES` 设置抓取代码/关键词；设为空字符串可关闭。`GET /api/intel/scheduler` 可查看配置和最近一次任务结果。定时任务仅在主服务进程启动，不会在测试导入或多 worker 初始化时启动。
 
-可选热点搜索源使用 Tavily Search API。设置环境变量 `TAVILY_API_KEY` 后，手动及定时抓取会将搜索结果一并清洗、去重入库；未设置时其余数据源仍正常工作。来源标记为 `tavily_search`。
-
 ## Railway 部署
 
 将本目录文件放入后端仓库根目录。仓库自带 Dockerfile 和 railway.json，使用 Dockerfile 构建；启动命令为 python -u server.py，健康检查路径为 /api/health。Docker 内监听 0.0.0.0，并读取 Railway 提供的 PORT。
