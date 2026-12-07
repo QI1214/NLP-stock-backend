@@ -10,6 +10,7 @@ import os
 import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from intel import ingest as ingest_intel, list_items as list_intel, lookup_a_share
+from scheduler import start as start_intel_scheduler, status as intel_scheduler_status
 
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8000"))
@@ -159,6 +160,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(list_intel(query.get("query", [""])[0], query.get("source", ["all"])[0], query.get("sort", ["time"])[0]))
             except Exception as exc:
                 return self.send_json({"error": {"code": "INTEL_READ_FAILED", "message": str(exc)}}, 500)
+        if path == "/api/intel/scheduler":
+            return self.send_json(intel_scheduler_status())
         if path == "/api/v1/markets":
             return self.send_json({"items": [{"id":"US","name":"美股","currency":"USD"},{"id":"CN","name":"A股","currency":"CNY"},{"id":"HK","name":"港股","currency":"HKD"}],"mock":True})
         if path.startswith("/api/v1/markets/") and path.endswith("/overview"):
@@ -242,5 +245,6 @@ class Handler(BaseHTTPRequestHandler):
         print(f"[API] {self.address_string()} - {fmt % args}")
 
 if __name__ == "__main__":
+    start_intel_scheduler()
     print(f"Mock stock API running at http://{HOST}:{PORT}", flush=True)
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

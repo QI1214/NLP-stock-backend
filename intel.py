@@ -22,6 +22,7 @@ EASTMONEY_SUGGEST_TOKEN = "5b2b05ed9c2b"  # public web-search token; not an acco
 EASTMONEY_NEWS_URL = "https://search-api-web.eastmoney.com/search/jsonp"
 EASTMONEY_REPORT_URL = "https://reportapi.eastmoney.com/report/list"
 CNINFO_URL = "https://www.cninfo.com.cn/new/hisAnnouncement/query"
+TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36",
            "Referer": "https://data.eastmoney.com/"}
 _STOCK_LOOKUP_CACHE = {}
@@ -288,10 +289,45 @@ def fetch_eastmoney_research(query: str, limit: int = 10):
     return results
 
 
+def fetch_tavily(query: str, limit: int = 10):
+    """Fetch current search results from Tavily when an API key is configured."""
+    api_key = os.environ.get("TAVILY_API_KEY", "").strip()
+    if not api_key:
+        return []
+    payload = json.dumps({"api_key": api_key, "query": f"{query.strip()} 最新 股票 市场热点",
+                          "topic": "news", "search_depth": "basic",
+                          "max_results": max(1, min(limit, 10)), "include_answer": False},
+                         ensure_ascii=False).encode("utf-8")
+    req = Request(TAVILY_SEARCH_URL, data=payload,
+                  headers={"Content-Type": "application/json", "User-Agent": HEADERS["User-Agent"]},
+                  method="POST")
+    with _open_public_source(req, timeout=15) as response:
+        data = _parse_response(response.read())
+    stock_code = normalize_code(query) or query.strip()[:80]
+    results = []
+    for row in data.get("results") or []:
+        title = clean_text(str(row.get("title") or ""))
+        content = clean_text(str(row.get("content") or ""))
+        if not title:
+            continue
+        published = str(row.get("published_date") or row.get("published_at") or "")[:32]
+        if not published:
+            published = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
+        raw = json.dumps({"title": title, "content": content, "score": row.get("score"),
+                          "published_date": published, "url": row.get("url", "")}, ensure_ascii=False)
+        results.append({"stock_code": stock_code, "source": "tavily_search", "title": title,
+                        "raw_content": raw, "url": str(row.get("url") or "https://tavily.com/"),
+                        "published_at": published})
+    return results
+
+
 def ingest(query: str, limit: int = 20):
     items = []
     failures = []
-    for adapter in (fetch_eastmoney, fetch_eastmoney_news, fetch_eastmoney_research):
+    adapters = [fetch_eastmoney, fetch_eastmoney_news, fetch_eastmoney_research]
+    if os.environ.get("TAVILY_API_KEY", "").strip():
+        adapters.append(fetch_tavily)
+    for adapter in adapters:
         try:
             items.extend(adapter(query, min(limit, 20)))
         except Exception as exc:
@@ -362,7 +398,7 @@ def _engagement_score(raw_content):
 def _rank_score(item, query, mode):
     age = _age_days(item.get("published_at") or item.get("fetched_at"))
     if mode == "hot":
-        source_weight = {"eastmoney_news": 1.0, "cninfo_notice": 0.6,
+        source_weight = {"eastmoney_news": 1.0, "tavily_search": 1.2, "cninfo_notice": 0.6,
                          "eastmoney_notice": 0.5, "eastmoney_research": 0.4}.get(item["source"], 0.3)
         headline = item["title"].lower()
         buzz_words = ("涨停", "暴涨", "突破", "利好", "重组", "回购", "增持", "减持", "创新高")
