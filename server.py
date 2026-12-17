@@ -235,6 +235,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error":{"code":"INVALID_REQUEST","message":str(exc)}},400)
             except market_data.DataUnavailable as exc:
                 return self.send_json({"error":{"code":"MARKET_DATA_UNAVAILABLE","message":str(exc)},"mock":False},502)
+        if path == "/api/live":
+            storage = storage_status()
+            return self.send_json({"status":"ok", "mode":"full" if storage["ready"] else "market_only",
+                                   "storage_ready":storage["ready"]})
+        if path.startswith("/api/intel") and not storage_status()["ready"]:
+            return self.storage_unavailable()
         if path == "/api/health":
             storage = storage_status()
             return self.send_json({"status": "ok" if storage["ready"] else "error", "service": "stocklens-api", "storage": storage}, 200 if storage["ready"] else 503)
@@ -362,6 +368,10 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             pass  # Peer closed or drain timed out.
 
+    def storage_unavailable(self):
+        return self.send_json({"error":{"code":"STORAGE_UNAVAILABLE",
+            "message":"资讯库未连接，请在 Railway 为后端挂载 /data 持久卷后重新部署。"}},503)
+
     def do_POST(self):
         parsed = urlparse(self.path)
         path = parsed.path
@@ -387,6 +397,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error":{"code":"INVALID_JSON","message":"请求格式错误"}},400)
         if not isinstance(body, dict):
             return self.send_json({"error":{"code":"INVALID_BODY","message":"请求正文必须是 JSON 对象"}},400)
+        if (path.startswith("/api/intel") or path == "/api/v2/research/chat") and not storage_status()["ready"]:
+            return self.storage_unavailable()
         if path == "/api/v2/research/chat":
             try:
                 return self.send_json(research.answer(body.get("question", ""), body.get("symbol", ""), all_stocks()))
@@ -437,10 +449,13 @@ class Handler(BaseHTTPRequestHandler):
         print(f"[API] {self.address_string()} - {fmt % args}")
 
 if __name__ == "__main__":
-    initialize_storage()
-    market_data.configure_persistence()
-    intel_jobs.restore({"ingest":ingest_intel, "ingest_fulltext":lambda value:ingest_intel(value,enrich=True),
-                       "document":lambda value:enrich_stored(int(value.split(":")[1]))})
-    start_intel_scheduler()
+    if storage_status()["ready"]:
+        initialize_storage()
+        market_data.configure_persistence()
+        intel_jobs.restore({"ingest":ingest_intel, "ingest_fulltext":lambda value:ingest_intel(value,enrich=True),
+                           "document":lambda value:enrich_stored(int(value.split(":")[1]))})
+        start_intel_scheduler()
+    else:
+        print("Market-only mode: attach Railway volume at /data to enable SQLite and scheduled jobs", flush=True)
     print(f"StockLens API running at http://{HOST}:{PORT}", flush=True)
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
