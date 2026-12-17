@@ -18,6 +18,5 @@ ENV HOST=0.0.0.0
 ENV PYTHONUNBUFFERED=1
 ENV STOCKLENS_INTEL_DB=/data/stock_intel.sqlite3
 RUN mkdir -p /data
-VOLUME ["/data"]
 EXPOSE 8000
 CMD ["python", "-u", "server.py"]
