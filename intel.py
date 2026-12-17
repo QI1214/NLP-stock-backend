@@ -9,13 +9,22 @@ import os
 import re
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing
 from datetime import datetime, timezone
 from urllib.parse import urlencode
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener, ProxyHandler, urlopen
 
-DB_PATH = os.environ.get("STOCKLENS_INTEL_DB", os.path.join(os.path.dirname(__file__), "stock_intel.sqlite3"))
+def database_path():
+    explicit = os.environ.get("STOCKLENS_INTEL_DB", "").strip()
+    if explicit:
+        return os.path.abspath(explicit)
+    mount = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "").strip()
+    return os.path.join(mount or os.path.dirname(__file__), "stock_intel.sqlite3")
+
+
+DB_PATH = database_path()
 EASTMONEY_URL = "https://np-anotice-stock.eastmoney.com/api/security/ann"
 EASTMONEY_SUGGEST_URL = "https://searchapi.eastmoney.com/api/suggest/get"
 EASTMONEY_SUGGEST_TOKEN = "5b2b05ed9c2b"  # public web-search token; not an account credential
@@ -62,11 +71,35 @@ def clean_text(raw: str) -> str:
 
 
 def normalize_code(value: str) -> str:
-    m = re.search(r"(?<!\d)(\d{6})(?:\.(?:SH|SZ|SS))?(?!\d)", value.upper())
+    m = re.search(r"(?<!\d)(\d{6})(?:\.(?:SH|SZ|SS|BJ))?(?!\d)", value.upper())
     return m.group(1) if m else ""
 
 
+def storage_status():
+    mount = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "").strip()
+    database = os.path.realpath(DB_PATH)
+    try:
+        persistent = bool(mount) and os.path.commonpath([database, os.path.realpath(mount)]) == os.path.realpath(mount)
+    except ValueError:
+        persistent = False
+    railway = bool(os.environ.get("RAILWAY_PROJECT_ID") or os.environ.get("RAILWAY_ENVIRONMENT_ID"))
+    return {"engine": "sqlite", "persistent": persistent, "database_path": database,
+            "volume_mount_path": mount or None, "railway": railway,
+            "ready": not railway or persistent}
+
+
+def initialize_storage():
+    status = storage_status()
+    if not status["ready"]:
+        raise RuntimeError("Railway 持久化未配置：请为后端挂载 /data 的 Volume，并将 STOCKLENS_INTEL_DB 设为 /data/stock_intel.sqlite3；数据库必须位于 RAILWAY_VOLUME_MOUNT_PATH 内。")
+    with closing(_connect()) as conn:
+        conn.execute("SELECT 1").fetchone()
+    return status
+
+
 def _connect():
+    parent = os.path.dirname(os.path.abspath(DB_PATH))
+    os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("""CREATE TABLE IF NOT EXISTS stock_intel (
@@ -75,6 +108,23 @@ def _connect():
       clean_content TEXT NOT NULL, url TEXT NOT NULL, content_hash TEXT NOT NULL UNIQUE,
       published_at TEXT NOT NULL, fetched_at TEXT NOT NULL)""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_stock_intel_code_date ON stock_intel(stock_code, published_at)")
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(stock_intel)")}
+    for column in ("full_content", "summary", "text_status", "text_error", "content_fetched_at"):
+        if column not in columns:
+            try:
+                conn.execute(f"ALTER TABLE stock_intel ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc):
+                    raise
+    conn.execute("""CREATE TABLE IF NOT EXISTS intel_queries (
+      query TEXT NOT NULL, intel_id INTEGER NOT NULL REFERENCES stock_intel(id) ON DELETE CASCADE,
+      fetched_at TEXT NOT NULL, PRIMARY KEY(query, intel_id))""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_intel_queries_item ON intel_queries(intel_id)")
+    conn.execute("CREATE TABLE IF NOT EXISTS stocklens_schema (name TEXT PRIMARY KEY)")
+    if not conn.execute("SELECT 1 FROM stocklens_schema WHERE name='query-associations-v1'").fetchone():
+        conn.execute("INSERT OR IGNORE INTO intel_queries SELECT query,id,fetched_at FROM stock_intel")
+        conn.execute("INSERT OR IGNORE INTO stocklens_schema VALUES('query-associations-v1')")
+    conn.commit()
     return conn
 
 
@@ -122,6 +172,7 @@ def lookup_a_share(query: str):
     with _open_public_source(req, timeout=8) as response:
         payload = _parse_response(response.read())
     rows = ((payload.get("QuotationCodeTable") or {}).get("Data") or [])
+    matches = []
     for row in rows:
         code = str(row.get("Code") or "")
         security_type = str(row.get("SecurityTypeName") or "")
@@ -130,14 +181,23 @@ def lookup_a_share(query: str):
             continue
         if requested_code and code != requested_code:
             continue
-        exchange = "SSE" if "沪" in security_type or code[0] in "569" else "SZSE"
+        if not requested_code and query.casefold() != str(row.get("Name") or "").strip().casefold():
+            continue
+        if security_type in {"北交所", "北A"} or code.startswith(("4", "8", "92")):
+            exchange = "BSE"
+        else:
+            exchange = "SSE" if "沪" in security_type or security_type == "科创板" or code.startswith("6") else "SZSE"
         result = {"code": code, "name": str(row.get("Name") or code), "exchange": exchange,
                   "market": "CN", "security_type": security_type}
-        _STOCK_LOOKUP_CACHE[cache_key] = result
-        _STOCK_LOOKUP_CACHE[code] = result
-        _STOCK_LOOKUP_CACHE[code + (".SS" if exchange == "SSE" else ".SZ")] = result
-        return result
-    return None
+        matches.append(result)
+    if len(matches) != 1:
+        return None
+    result = matches[0]
+    code, exchange = result["code"], result["exchange"]
+    _STOCK_LOOKUP_CACHE[cache_key] = result
+    _STOCK_LOOKUP_CACHE[code] = result
+    _STOCK_LOOKUP_CACHE[code + {"SSE": ".SS", "SZSE": ".SZ", "BSE": ".BJ"}[exchange]] = result
+    return result
 
 
 def resolve_stock_keyword(query: str) -> str:
@@ -159,7 +219,7 @@ def fetch_eastmoney(query: str, limit: int = 20):
         return fetch_cninfo_keyword(query, limit)
     results = []
     params = {"sr": "-1", "page_size": str(max(1, min(limit, 50))), "page_index": "1",
-              "ann_type": "SHA,SZA", "stock_list": code, "client_source": "web"}
+              "ann_type": "SHA,SZA,BJA", "stock_list": code, "client_source": "web"}
     req = Request(EASTMONEY_URL + "?" + urlencode(params), headers=HEADERS)
     with _open_public_source(req, timeout=12) as response:
         payload = _parse_response(response.read())
@@ -183,7 +243,7 @@ def fetch_eastmoney(query: str, limit: int = 20):
                 published = datetime.fromtimestamp(int(published[:10]), timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
             except (ValueError, OSError):
                 pass
-        published = published[:32] or datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
+        published = published[:32] or ""
         results.append({"stock_code": normalize_code(row_code) or row_code, "source": "eastmoney_notice",
                         "title": title, "raw_content": raw,
                         "url": f"https://data.eastmoney.com/notices/detail/{row_code}/{art_code}.html" if art_code else "https://data.eastmoney.com/notices/",
@@ -213,9 +273,11 @@ def fetch_cninfo_keyword(query: str, limit: int = 20):
             continue
         raw = json.dumps({"title": raw_title, "announcement": row}, ensure_ascii=False)
         try:
-            published = datetime.fromtimestamp(int(row.get("announcementTime", 0)) / 1000).astimezone().strftime("%Y-%m-%d %H:%M")
+            if int(row.get("announcementTime") or 0) <= 0:
+                raise ValueError("缺少公告发布时间")
+            published = datetime.fromtimestamp(int(row.get("announcementTime") or "") / 1000).astimezone().strftime("%Y-%m-%d %H:%M")
         except (ValueError, TypeError, OSError):
-            published = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
+            published = ""
         adjunct = str(row.get("adjunctUrl") or "")
         results.append({"stock_code": code, "source": "cninfo_notice", "title": title,
                         "raw_content": raw,
@@ -246,8 +308,8 @@ def fetch_eastmoney_news(query: str, limit: int = 10):
         if not title:
             continue
         raw = json.dumps({"title": title_raw, "content": content_raw, "news": row}, ensure_ascii=False)
-        date = str(row.get("date") or "")[:32] or datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
-        url = str(row.get("url") or "")
+        date = str(row.get("date") or "")[:32] or ""
+        url = re.sub(r"^http://", "https://", str(row.get("url") or ""))
         if not url and row.get("code"):
             url = "https://finance.eastmoney.com/a/" + str(row["code"]) + ".html"
         results.append({"stock_code": code, "source": "eastmoney_news", "title": title,
@@ -280,7 +342,7 @@ def fetch_eastmoney_research(query: str, limit: int = 10):
         if not title or not re.fullmatch(r"\d{6}", stock_code):
             continue
         raw = json.dumps({"title": title, "research_report": row}, ensure_ascii=False)
-        published = str(row.get("publishDate") or "")[:16] or datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
+        published = str(row.get("publishDate") or "")[:16] or ""
         info_code = str(row.get("infoCode") or "")
         url = f"https://pdf.dfcfw.com/pdf/H3_{info_code}_1.pdf" if info_code else "https://data.eastmoney.com/report/stock.jshtml"
         results.append({"stock_code": stock_code, "source": "eastmoney_research", "title": title,
@@ -288,16 +350,44 @@ def fetch_eastmoney_research(query: str, limit: int = 10):
     return results
 
 
-def ingest(query: str, limit: int = 20):
+def ingest(query: str, limit: int = 20, enrich=False):
     items = []
     failures = []
-    for adapter in (fetch_eastmoney, fetch_eastmoney_news, fetch_eastmoney_research):
-        try:
-            items.extend(adapter(query, min(limit, 20)))
-        except Exception as exc:
-            failures.append(f"{adapter.__name__}: {exc}")
+    adapters = (fetch_eastmoney, fetch_eastmoney_news, fetch_eastmoney_research)
+    source_names = ("fetch_eastmoney", "fetch_eastmoney_news", "fetch_eastmoney_research")
+    executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="intel-source")
+    futures = [executor.submit(adapter, query, min(limit, 20)) for adapter in adapters]
+    try:
+        done, pending = wait(futures, timeout=45)
+        # Preserve deterministic source precedence for deduplication.
+        for source_name, future in zip(source_names, futures):
+            if future in pending:
+                future.cancel()
+                failures.append(f"{source_name}: 数据源超过45秒，已保留其他来源结果")
+                continue
+            try:
+                items.extend(future.result())
+            except Exception as exc:
+                failures.append(f"{source_name}: {exc}")
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
     if not items and failures:
         raise RuntimeError("；".join(failures))
+    content_errors = []
+    if enrich:
+        if __package__:
+            from .documents import extract
+        else:
+            from documents import extract
+        selected = items
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures = [(item, pool.submit(extract, item)) for item in selected]
+            for item, future in futures:
+                try:
+                    item.update(future.result())
+                except Exception as exc:
+                    item.update(text_status="extraction_failed", text_error=str(exc))
+                    content_errors.append(f"{item['source']}: {exc}")
     fetched_at = datetime.now().astimezone().isoformat(timespec="seconds")
     inserted = 0
     with closing(_connect()) as conn:
@@ -310,10 +400,41 @@ def ingest(query: str, limit: int = 20):
                   VALUES(?,?,?,?,?,?,?,?,?,?)""", (item["stock_code"], query, item["source"], item["title"], item["raw_content"],
                   item["clean_content"], item["url"], digest, item["published_at"], fetched_at))
                 inserted += cur.rowcount
+                row = conn.execute("SELECT id FROM stock_intel WHERE content_hash=?", (digest,)).fetchone()
+                conn.execute("INSERT OR REPLACE INTO intel_queries(query,intel_id,fetched_at) VALUES(?,?,?)",
+                             (query.strip(), row[0], fetched_at))
+                if item.get("text_status"):
+                    content = item.get("full_content", "")
+                    conn.execute("""UPDATE stock_intel SET
+                        full_content=CASE WHEN ?<>'' THEN ? ELSE full_content END,
+                        summary=CASE WHEN ?<>'' THEN ? ELSE summary END,
+                        text_status=CASE WHEN ?<>'' OR full_content='' THEN ? ELSE text_status END,
+                        text_error=?,
+                        content_fetched_at=CASE WHEN ?<>'' OR full_content='' THEN ? ELSE content_fetched_at END
+                        WHERE id=?""",
+                        (content,content,item.get("summary", ""),item.get("summary", ""),content,item["text_status"],item.get("text_error", ""),content,fetched_at,row[0]))
     sources = sorted({item["source"] for item in items})
     return {"query": query, "fetched": len(items), "inserted": inserted, "skipped": len(items) - inserted,
             "source": ",".join(sources), "source_counts": {source: sum(item["source"] == source for item in items) for source in sources},
-            "source_errors": failures, "fetched_at": fetched_at}
+            "source_errors": failures, "content_errors":content_errors,
+            "fulltext_enriched":sum(bool(item.get("full_content")) for item in items), "fetched_at": fetched_at}
+
+
+def enrich_stored(item_id):
+    if __package__:
+        from .documents import extract
+    else:
+        from documents import extract
+    with closing(_connect()) as conn:
+        row = conn.execute("SELECT * FROM stock_intel WHERE id=?", (int(item_id),)).fetchone()
+    if row is None:
+        raise ValueError("资讯不存在")
+    result = extract(dict(row))
+    with closing(_connect()) as conn:
+        with conn:
+            conn.execute("UPDATE stock_intel SET full_content=?,summary=?,text_status=?,text_error=?,content_fetched_at=? WHERE id=?",
+                (result["full_content"],result["summary"],result["text_status"],result["text_error"],datetime.now().astimezone().isoformat(timespec="seconds"),int(item_id)))
+    return {"id":int(item_id), "text_status":result["text_status"], "characters":len(result["full_content"])}
 
 
 def _age_days(value):
@@ -360,7 +481,7 @@ def _engagement_score(raw_content):
 
 
 def _rank_score(item, query, mode):
-    age = _age_days(item.get("published_at") or item.get("fetched_at"))
+    age = _age_days(item.get("published_at")) if item.get("published_at") else 3650
     if mode == "hot":
         source_weight = {"eastmoney_news": 1.0, "cninfo_notice": 0.6,
                          "eastmoney_notice": 0.5, "eastmoney_research": 0.4}.get(item["source"], 0.3)
@@ -371,7 +492,7 @@ def _rank_score(item, query, mode):
                      + source_weight + min(buzz, 4) * 1.5, 3)
     q = query.strip().lower()
     title = item["title"].lower()
-    body = item["clean_content"].lower()
+    body = (item.get("full_content") or item["clean_content"]).lower()
     score = 0.0
     code = normalize_code(query)
     if code:
@@ -397,8 +518,8 @@ def list_items(query="", source="all", sort="time", limit=100):
     if code:
         terms.append("stock_code=?"); params.append(code)
     elif query.strip():
-        terms.append("(query LIKE ? OR title LIKE ? OR clean_content LIKE ?)")
-        pattern = "%" + query.strip() + "%"; params.extend([pattern, pattern, pattern])
+        terms.append("(query LIKE ? OR title LIKE ? OR clean_content LIKE ? OR full_content LIKE ? OR EXISTS (SELECT 1 FROM intel_queries iq WHERE iq.intel_id=stock_intel.id AND iq.query=?))")
+        pattern = "%" + query.strip() + "%"; params.extend([pattern, pattern, pattern, pattern, query.strip()])
     if source != "all":
         terms.append("source=?"); params.append(source)
     where = " WHERE " + " AND ".join(terms) if terms else ""

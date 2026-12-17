@@ -1,0 +1,2 @@
+# Optional: set STOCKLENS_MARKET_PROVIDER=akshare after installation.
+akshare==1.20.78

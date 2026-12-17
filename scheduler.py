@@ -5,7 +5,10 @@ import logging
 import os
 import threading
 
-from intel import ingest
+if __package__:
+    from .intel import ingest
+else:
+    from intel import ingest
 
 LOGGER = logging.getLogger("stocklens.scheduler")
 _stop = threading.Event()

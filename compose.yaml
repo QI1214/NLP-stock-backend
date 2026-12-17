@@ -1,0 +1,14 @@
+services:
+  stocklens:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      HOST: 0.0.0.0
+      STOCKLENS_INTEL_DB: /data/stock_intel.sqlite3
+    volumes:
+      - stocklens-data:/data
+    restart: unless-stopped
+
+volumes:
+  stocklens-data:

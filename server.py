@@ -8,9 +8,24 @@ import random
 import re
 import os
 import sys
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from intel import ingest as ingest_intel, list_items as list_intel, lookup_a_share
-from scheduler import start as start_intel_scheduler, status as intel_scheduler_status
+import socket
+from time import monotonic
+from concurrent.futures import ThreadPoolExecutor
+if __package__:
+    from .intel import fetch_eastmoney
+    from .intel import ingest as ingest_intel, list_items as list_intel, lookup_a_share, initialize_storage, storage_status, enrich_stored
+    from .scheduler import start as start_intel_scheduler, status as intel_scheduler_status
+    from .intel_jobs import jobs as intel_jobs, QueueFull
+    from . import market_data, catalog, research, scanner
+else:
+    from intel import fetch_eastmoney
+    from intel import ingest as ingest_intel, list_items as list_intel, lookup_a_share, initialize_storage, storage_status, enrich_stored
+    from scheduler import start as start_intel_scheduler, status as intel_scheduler_status
+    from intel_jobs import jobs as intel_jobs, QueueFull
+    import market_data
+    import catalog
+    import research
+    import scanner
 
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8000"))
@@ -67,7 +82,7 @@ STOCKS = {
 
 def market_for(code, exchange):
     if exchange == "HKEX" or code.endswith(".HK"): return "HK"
-    if exchange in ("SSE", "SZSE") or code.endswith((".SS", ".SZ")): return "CN"
+    if exchange in ("SSE", "SZSE", "BSE") or code.endswith((".SS", ".SZ", ".BJ")): return "CN"
     return "US"
 
 def stock_data(code):
@@ -83,7 +98,7 @@ def stock_data(code):
         except Exception: dynamic = None
         if not dynamic:
             raise KeyError(code)
-        code = dynamic["code"] + (".SS" if dynamic["exchange"] == "SSE" else ".SZ")
+        code = dynamic["code"] + {"SSE": ".SS", "SZSE": ".SZ", "BSE": ".BJ"}[dynamic["exchange"]]
         name = cn = dynamic["name"]
         exchange = dynamic["exchange"]
         seed = sum(ord(c) for c in code)
@@ -153,8 +168,118 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
         query = parse_qs(parsed.query)
+        if path.startswith("/api/v2/"):
+            try:
+                samples = all_stocks()
+                if path == "/api/v2/stocks/search":
+                    q = query.get("q", [""])[0].strip().lower()
+                    market = query.get("market", ["ALL"])[0].upper()
+                    if query.get("scope", [""])[0] == "all_ashares":
+                        return self.send_json(scanner.search(q, query.get("sort", ["symbol"])[0],
+                            query.get("page", ["1"])[0], query.get("page_size", ["50"])[0]))
+                    selected = [s for s in samples if market in ("ALL", s["market"]) and (not q or any(q in s[k].lower() for k in ("symbol", "name", "name_zh")))]
+                    if not selected and q and market in ("ALL", "CN"):
+                        try:
+                            item = catalog.resolve(q, samples)
+                            return self.send_json({"items": [item], "total": 1, "mock": item["mock"]})
+                        except KeyError:
+                            return self.send_json({"items": [], "total": 0, "mock": False})
+                    result = catalog.snapshot(selected)
+                    return self.send_json({**result, "total": len(result["items"])})
+                match = re.fullmatch(r"/api/v2/stocks/([^/]+)", path)
+                if match:
+                    return self.send_json(catalog.resolve(match[1], samples, include_history=True))
+                match = re.fullmatch(r"/api/v2/markets/(ALL|CN|US|HK)/overview", path)
+                if match:
+                    market = match[1]
+                    if market == 'CN':
+                        return self.send_json(scanner.overview())
+                    selected = [s for s in samples if market in ("ALL", s["market"])]
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        quotes_future = pool.submit(catalog.snapshot, selected)
+                        indices_future = pool.submit(catalog.indices) if market in ("CN", "ALL") else None
+                        result = quotes_future.result()
+                        real_indices, index_errors = indices_future.result() if indices_future else ([], [])
+                    foreign, unavailable = catalog.overseas_indices(market)
+                    overview = {"market":market, "indices":foreign + real_indices}
+                    errors = result["errors"]
+                    index_errors.extend(unavailable)
+                    items = result["items"]
+                    return self.send_json({**overview, **result, "errors": errors + index_errors,
+                        "breadth": {"up":sum(s["change_percent"] > 0 for s in items), "down":sum(s["change_percent"] < 0 for s in items),
+                                    "flat":sum(s["change_percent"] == 0 for s in items), "is_sample":True}})
+                if path == "/api/v2/rankings":
+                    market = query.get("market", ["ALL"])[0].upper()
+                    if market in ("ALL", "CN"):
+                        ranking_type = query.get("type", ["gainers"])[0]
+                        if ranking_type not in {"gainers", "losers"}:
+                            raise ValueError("排行榜类型无效")
+                        return self.send_json(scanner.search(sort=ranking_type, page_size=10, ranking=True))
+                    result = catalog.snapshot([s for s in samples if market in ("ALL", s["market"])])
+                    result["items"].sort(key=lambda s:s["change_percent"], reverse=query.get("type", ["gainers"])[0] != "losers")
+                    result["items"] = result["items"][:10]
+                    return self.send_json(result)
+                if path == "/api/v2/analytics/compare":
+                    symbols = [s.strip() for s in query.get("symbols", [""])[0].split(",") if s.strip()]
+                    if not 2 <= len(symbols) <= 5:
+                        raise ValueError("比较需选择2–5只股票")
+                    with ThreadPoolExecutor(max_workers=5) as pool:
+                        items = list(pool.map(lambda symbol:catalog.resolve(symbol, samples, include_history=True), symbols))
+                    if len({s["symbol"] for s in items}) != len(items):
+                        raise ValueError("请选择不同股票进行比较")
+                    return self.send_json({"items":items, "mock":any(s["mock"] for s in items)})
+                return self.send_json({"error":{"code":"NOT_FOUND","message":"未找到接口"}},404)
+            except KeyError:
+                return self.send_json({"error":{"code":"STOCK_NOT_FOUND","message":"未找到该股票，请输入完整公司名称或代码"}},404)
+            except ValueError as exc:
+                return self.send_json({"error":{"code":"INVALID_REQUEST","message":str(exc)}},400)
+            except market_data.DataUnavailable as exc:
+                return self.send_json({"error":{"code":"MARKET_DATA_UNAVAILABLE","message":str(exc)},"mock":False},502)
         if path == "/api/health":
-            return self.send_json({"status": "ok", "service": "stocklens-api"})
+            storage = storage_status()
+            return self.send_json({"status": "ok" if storage["ready"] else "error", "service": "stocklens-api", "storage": storage}, 200 if storage["ready"] else 503)
+        job_match = re.fullmatch(r"/api/intel/jobs/([a-f0-9]{32})", path)
+        if job_match:
+            job = intel_jobs.get(job_match[1])
+            if job is None:
+                return self.send_json({"error": {"code": "INTEL_JOB_NOT_FOUND", "message": "抓取任务不存在或已过期，后端可能已重启；请先查看已存数据"}}, 404)
+            return self.send_json(job)
+        real_match = re.fullmatch(r"/api/v1/ashares/([^/]+)/(quote|history|fund-flow|flow-snapshot|comparison|industry|notices)", path)
+        if real_match or path == "/api/v1/ashares/boards":
+            try:
+                if not real_match:
+                    payload = market_data.boards()
+                else:
+                    symbol, resource = real_match.groups()
+                    if resource == "quote":
+                        payload = market_data.quote(symbol)
+                    elif resource == "history":
+                        payload = market_data.history(symbol, query.get("period", ["day"])[0],
+                                                      query.get("adjust", ["none"])[0], query.get("limit", ["320"])[0])
+                    elif resource == "flow-snapshot":
+                        payload = market_data.flow_snapshot(symbol)
+                    elif resource == "fund-flow":
+                        payload = market_data.fund_flow(symbol)
+                    elif resource == "notices":
+                        code = market_data.identity(symbol)["code"]
+                        def notices():
+                            rows = fetch_eastmoney(code, 5)
+                            return {"source": "东方财富公告", "items": [
+                                {k: row[k] for k in ("title", "url", "published_at")}
+                                for row in rows if row["stock_code"] == code][:5]}
+                        payload = market_data.cached(("ashare_notices", code), 300, notices)
+                    elif resource == "industry":
+                        payload = market_data.industry(symbol)
+                    else:
+                        payload = market_data.comparison(symbol, query.get("board", [""])[0], query.get("limit", ["320"])[0])
+                return self.send_json(payload)
+            except (ValueError, TypeError) as exc:
+                return self.send_json({"error": {"code": "INVALID_MARKET_REQUEST", "message": str(exc)}}, 400)
+            except market_data.DataUnavailable as exc:
+                return self.send_json({"error": {"code": "MARKET_DATA_UNAVAILABLE", "message": str(exc), "retry_after": getattr(exc, "retry_after", 5)}, "mock": False}, 502)
+            except Exception as exc:
+                print(f"[MARKET] {type(exc).__name__}: {exc}")
+                return self.send_json({"error": {"code": "MARKET_DATA_FAILED", "message": "行情服务异常，请稍后重试"}, "mock": False}, 502)
         if path == "/api/intel":
             try:
                 return self.send_json(list_intel(query.get("query", [""])[0], query.get("source", ["all"])[0], query.get("sort", ["time"])[0]))
@@ -215,18 +340,85 @@ class Handler(BaseHTTPRequestHandler):
             except KeyError: return self.send_json({"error": "Stock not found"}, 404)
         self.send_json({"error": "Not found", "hint": "/api/stock/AAPL"}, 404)
 
+    def _reject_length(self, message, status=400):
+        code = "BODY_TOO_LARGE" if status == 413 else "INVALID_LENGTH"
+        self.send_json({"error": {"code": code, "message": message}}, status)
+        # Closing with unread POST data can reset the connection on Windows.
+        # Finish the response first, then discard late bytes within fixed limits.
+        try:
+            self.wfile.flush()
+            self.connection.shutdown(socket.SHUT_WR)
+            deadline = monotonic() + 0.2
+            remaining = 65536
+            while remaining:
+                timeout = deadline - monotonic()
+                if timeout <= 0:
+                    break
+                self.connection.settimeout(timeout)
+                chunk = self.connection.recv(min(8192, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            pass  # Peer closed or drain timed out.
+
     def do_POST(self):
         parsed = urlparse(self.path)
         path = parsed.path
-        length = int(self.headers.get("Content-Length", "0"))
-        try: body = json.loads(self.rfile.read(length) or b"{}")
-        except json.JSONDecodeError: return self.send_json({"error":{"code":"INVALID_JSON","message":"请求格式错误"}},400)
+        self.close_connection = True
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get("Transfer-Encoding") or len(lengths) > 1:
+            return self._reject_length("请求长度格式错误")
+        raw_length = lengths[0] if lengths else "0"
+        if not re.fullmatch(r"[0-9]{1,10}", raw_length):
+            return self._reject_length("Content-Length 必须是非负整数")
+        length = int(raw_length)
+        if length > 1024 * 1024:
+            return self._reject_length("请求正文不能超过1MB", 413)
+        self.connection.settimeout(10)
+        try:
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                return self.send_json({"error":{"code":"INCOMPLETE_BODY","message":"请求正文不完整"}},400)
+            body = json.loads(raw or b"{}")
+        except (socket.timeout, TimeoutError):
+            return self.send_json({"error":{"code":"BODY_TIMEOUT","message":"读取请求正文超时"}},408)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return self.send_json({"error":{"code":"INVALID_JSON","message":"请求格式错误"}},400)
         if not isinstance(body, dict):
             return self.send_json({"error":{"code":"INVALID_BODY","message":"请求正文必须是 JSON 对象"}},400)
+        if path == "/api/v2/research/chat":
+            try:
+                return self.send_json(research.answer(body.get("question", ""), body.get("symbol", ""), all_stocks()))
+            except KeyError:
+                return self.send_json({"error":{"code":"STOCK_NOT_FOUND","message":"未找到关联A股，请输入完整公司名称或代码"}},404)
+            except ValueError as exc:
+                return self.send_json({"error":{"code":"INVALID_RESEARCH_QUERY","message":str(exc)}},400)
+            except market_data.DataUnavailable as exc:
+                return self.send_json({"error":{"code":"MARKET_DATA_UNAVAILABLE","message":str(exc)}},502)
+        if path == "/api/intel/content":
+            try:
+                item_id = int(body.get("id", 0))
+                if item_id <= 0:
+                    raise ValueError("请输入有效资讯ID")
+                return self.send_json(intel_jobs.submit("document:" + str(item_id), lambda value: enrich_stored(int(value.split(":")[1])), kind="document"), 202)
+            except (ValueError, TypeError) as exc:
+                return self.send_json({"error":{"code":"INVALID_ITEM","message":str(exc)}},400)
+            except QueueFull as exc:
+                return self.send_json({"error":{"code":"INTEL_QUEUE_FULL","message":str(exc)}},429)
         if path == "/api/intel/fetch":
-            query = str(body.get("query", "")).strip()[:80]
+            if not isinstance(body.get("query", ""), str):
+                return self.send_json({"error":{"code":"INVALID_QUERY","message":"查询必须是字符串"}},400)
+            query = body.get("query", "").strip()[:80]
             if not query:
                 return self.send_json({"error":{"code":"EMPTY_QUERY","message":"请输入 A 股代码或关键词"}},400)
+            if parse_qs(parsed.query).get("async", [""])[0] == "1":
+                try:
+                    fulltext = parse_qs(parsed.query).get("fulltext", [""])[0] == "1"
+                    worker = (lambda value: ingest_intel(value, enrich=True)) if fulltext else ingest_intel
+                    return self.send_json(intel_jobs.submit(query, worker, kind="ingest_fulltext" if fulltext else "ingest"), 202)
+                except QueueFull as exc:
+                    return self.send_json({"error": {"code": "INTEL_QUEUE_FULL", "message": str(exc)}}, 429)
             try:
                 return self.send_json(ingest_intel(query))
             except Exception as exc:
@@ -245,6 +437,10 @@ class Handler(BaseHTTPRequestHandler):
         print(f"[API] {self.address_string()} - {fmt % args}")
 
 if __name__ == "__main__":
+    initialize_storage()
+    market_data.configure_persistence()
+    intel_jobs.restore({"ingest":ingest_intel, "ingest_fulltext":lambda value:ingest_intel(value,enrich=True),
+                       "document":lambda value:enrich_stored(int(value.split(":")[1]))})
     start_intel_scheduler()
-    print(f"Mock stock API running at http://{HOST}:{PORT}", flush=True)
+    print(f"StockLens API running at http://{HOST}:{PORT}", flush=True)
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
