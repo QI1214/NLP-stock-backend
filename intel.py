@@ -350,7 +350,24 @@ def fetch_eastmoney_research(query: str, limit: int = 10):
     return results
 
 
-def ingest(query: str, limit: int = 20, enrich=False):
+def detail_items(code):
+    with closing(_connect()) as conn:
+        rows = conn.execute("""
+            SELECT title, source, published_at, url, text_status FROM (
+                SELECT title, source, published_at, url, text_status, id,
+                       ROW_NUMBER() OVER (PARTITION BY CASE WHEN source LIKE '%notice' THEN 'notice' ELSE source END
+                                          ORDER BY published_at DESC, id DESC) AS position
+                FROM stock_intel WHERE stock_code=?
+            ) WHERE position<=5 ORDER BY published_at DESC, id DESC
+        """, (code,)).fetchall()
+    return [dict(row) for row in rows]
+
+
+def ingest_detail(code):
+    return ingest(code, limit=5, enrich=True, missing_only=True)
+
+
+def ingest(query: str, limit: int = 20, enrich=False, missing_only=False):
     items = []
     failures = []
     adapters = (fetch_eastmoney, fetch_eastmoney_news, fetch_eastmoney_research)
@@ -380,6 +397,11 @@ def ingest(query: str, limit: int = 20, enrich=False):
         else:
             from documents import extract
         selected = items
+        if missing_only:
+            with closing(_connect()) as conn:
+                existing = {row[0] for row in conn.execute(
+                    "SELECT url FROM stock_intel WHERE stock_code=? AND full_content<>''", (query,))}
+            selected = [item for item in items if item.get("url") not in existing]
         with ThreadPoolExecutor(max_workers=3) as pool:
             futures = [(item, pool.submit(extract, item)) for item in selected]
             for item, future in futures:

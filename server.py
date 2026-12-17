@@ -12,13 +12,13 @@ import socket
 from time import monotonic
 from concurrent.futures import ThreadPoolExecutor
 if __package__:
-    from .intel import fetch_eastmoney
+    from .intel import fetch_eastmoney, detail_items, ingest_detail
     from .intel import ingest as ingest_intel, list_items as list_intel, lookup_a_share, initialize_storage, storage_status, enrich_stored
     from .scheduler import start as start_intel_scheduler, status as intel_scheduler_status
     from .intel_jobs import jobs as intel_jobs, QueueFull
     from . import market_data, catalog, research, scanner
 else:
-    from intel import fetch_eastmoney
+    from intel import fetch_eastmoney, detail_items, ingest_detail
     from intel import ingest as ingest_intel, list_items as list_intel, lookup_a_share, initialize_storage, storage_status, enrich_stored
     from scheduler import start as start_intel_scheduler, status as intel_scheduler_status
     from intel_jobs import jobs as intel_jobs, QueueFull
@@ -286,6 +286,8 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 print(f"[MARKET] {type(exc).__name__}: {exc}")
                 return self.send_json({"error": {"code": "MARKET_DATA_FAILED", "message": "行情服务异常，请稍后重试"}, "mock": False}, 502)
+        if path == "/api/intel/detail":
+            return self.detail_news(query.get("query", [""])[0], False)
         if path == "/api/intel":
             try:
                 return self.send_json(list_intel(query.get("query", [""])[0], query.get("source", ["all"])[0], query.get("sort", ["time"])[0]))
@@ -368,6 +370,22 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             pass  # Peer closed or drain timed out.
 
+    def detail_news(self, symbol, refresh):
+        try:
+            code = market_data.identity(symbol)["code"]
+        except (ValueError, TypeError):
+            return self.send_json({"error":{"message":"请输入有效 A 股代码"}}, 400)
+        items = detail_items(code)
+        if not refresh:
+            return self.send_json({"items":items})
+        try:
+            job = intel_jobs.submit(code, ingest_detail, kind="detail", reuse_seconds=900)
+            if job.get("cached"):
+                items = detail_items(code)
+            return self.send_json({"items":items,"job":job}, 200 if job.get("cached") else 202)
+        except QueueFull:
+            return self.send_json({"items":items,"error":{"message":"抓取队列已满，请稍后刷新"}},429)
+
     def storage_unavailable(self):
         return self.send_json({"error":{"code":"STORAGE_UNAVAILABLE",
             "message":"资讯库未连接，请在 Railway 为后端挂载 /data 持久卷后重新部署。"}},503)
@@ -408,6 +426,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error":{"code":"INVALID_RESEARCH_QUERY","message":str(exc)}},400)
             except market_data.DataUnavailable as exc:
                 return self.send_json({"error":{"code":"MARKET_DATA_UNAVAILABLE","message":str(exc)}},502)
+        if path == "/api/intel/detail":
+            return self.detail_news(body.get("query"), True)
         if path == "/api/intel/content":
             try:
                 item_id = int(body.get("id", 0))
@@ -452,7 +472,7 @@ if __name__ == "__main__":
     if storage_status()["ready"]:
         initialize_storage()
         market_data.configure_persistence()
-        intel_jobs.restore({"ingest":ingest_intel, "ingest_fulltext":lambda value:ingest_intel(value,enrich=True),
+        intel_jobs.restore({"detail":ingest_detail, "ingest":ingest_intel, "ingest_fulltext":lambda value:ingest_intel(value,enrich=True),
                            "document":lambda value:enrich_stored(int(value.split(":")[1]))})
         start_intel_scheduler()
     else:

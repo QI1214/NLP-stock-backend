@@ -68,12 +68,21 @@ class IntelJobs:
     def _public(job):
         return copy.deepcopy({k: v for k, v in job.items() if not k.startswith("_")})
 
-    def submit(self, query, worker, kind="ingest"):
+    def submit(self, query, worker, kind="ingest", reuse_seconds=0):
         with self._lock:
             self._prune()
             key = (kind, query)
             if key in self._active:
                 return self._public(self._jobs[self._active[key]])
+            if reuse_seconds:
+                for past in reversed(self._jobs.values()):
+                    if (past.get("kind", "ingest"), past["query"]) != key:
+                        continue
+                    if (past["state"] == "succeeded" and past["result"].get("fetched", 0)
+                            and not past["result"].get("source_errors")
+                            and time.monotonic() - past["_finished"] < reuse_seconds):
+                        return {**self._public(past), "cached": True}
+                    break
             if len(self._active) >= self._max_pending:
                 raise QueueFull("抓取任务较多，请稍后重试")
             job_id = uuid.uuid4().hex
