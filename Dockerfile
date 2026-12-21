@@ -10,6 +10,7 @@ COPY catalog.py ./catalog.py
 COPY scanner.py ./scanner.py
 COPY trading_status.py ./trading_status.py
 COPY documents.py ./documents.py
+COPY debate.py ./debate.py
 COPY research.py ./research.py
 COPY state_store.py ./state_store.py
 COPY intel_jobs.py ./intel_jobs.py

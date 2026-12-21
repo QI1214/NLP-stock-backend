@@ -16,7 +16,7 @@ if __package__:
     from .intel import ingest as ingest_intel, list_items as list_intel, lookup_a_share, initialize_storage, storage_status, enrich_stored
     from .scheduler import start as start_intel_scheduler, status as intel_scheduler_status
     from .intel_jobs import jobs as intel_jobs, QueueFull
-    from . import market_data, catalog, research, scanner
+    from . import market_data, catalog, research, scanner, debate
 else:
     from intel import fetch_eastmoney, detail_items, ingest_detail
     from intel import ingest as ingest_intel, list_items as list_intel, lookup_a_share, initialize_storage, storage_status, enrich_stored
@@ -26,6 +26,7 @@ else:
     import catalog
     import research
     import scanner
+    import debate
 
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8000"))
@@ -250,7 +251,7 @@ class Handler(BaseHTTPRequestHandler):
             if job is None:
                 return self.send_json({"error": {"code": "INTEL_JOB_NOT_FOUND", "message": "抓取任务不存在或已过期，后端可能已重启；请先查看已存数据"}}, 404)
             return self.send_json(job)
-        real_match = re.fullmatch(r"/api/v1/ashares/([^/]+)/(quote|history|fund-flow|flow-snapshot|comparison|industry|notices)", path)
+        real_match = re.fullmatch(r"/api/v1/ashares/([^/]+)/(quote|history|fund-flow|flow-snapshot|comparison|industry|notices|report)", path)
         if real_match or path == "/api/v1/ashares/boards":
             try:
                 if not real_match:
@@ -259,6 +260,9 @@ class Handler(BaseHTTPRequestHandler):
                     symbol, resource = real_match.groups()
                     if resource == "quote":
                         payload = market_data.quote(symbol)
+                    elif resource == "report":
+                        code = market_data.identity(symbol)["code"]
+                        payload = research.report(code, market_data.history(code))
                     elif resource == "history":
                         payload = market_data.history(symbol, query.get("period", ["day"])[0],
                                                       query.get("adjust", ["none"])[0], query.get("limit", ["320"])[0])
@@ -417,6 +421,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error":{"code":"INVALID_BODY","message":"请求正文必须是 JSON 对象"}},400)
         if (path.startswith("/api/intel") or path == "/api/v2/research/chat") and not storage_status()["ready"]:
             return self.storage_unavailable()
+        if path == "/api/v2/research/debate":
+            origin = self.headers.get("Origin")
+            if origin and origin not in {"https://nlp-stock-frontend.pages.dev", "http://localhost:5173", "http://127.0.0.1:5173"}:
+                return self.send_json({"error":{"message":"不支持此来源"}},403)
+            ip = self.client_address[0]
+            if os.getenv("RAILWAY_ENVIRONMENT_ID"):
+                ip = self.headers.get("X-Real-IP") or ip
+            payload, status = debate.run(body, ip)
+            return self.send_json(payload, status)
         if path == "/api/v2/research/chat":
             try:
                 return self.send_json(research.answer(body.get("question", ""), body.get("symbol", ""), all_stocks()))

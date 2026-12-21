@@ -1,5 +1,7 @@
 """Grounded retrieval and extractive research; never claims to be an LLM."""
 import re
+import hashlib
+import json
 from datetime import datetime, timezone
 if __package__:
     from . import intel, catalog
@@ -54,3 +56,70 @@ def answer(question, symbol="", samples=()):
     return {"answer":"\n\n".join(paragraphs), "sources":sources, "method":"extractive_retrieval",
             "data_status":"real" if quote or selected else "no_context", "data_source":"实时公开行情 / SQLite文献",
             "timestamp":datetime.now(timezone.utc).isoformat(timespec="seconds"), "missing_fields":missing}
+from datetime import timedelta
+from bisect import bisect_left, bisect_right
+
+CN = timezone(timedelta(hours=8))
+GOOD = set("扭亏 预增 增持 回购 中标 超预期 上调 创新高 减亏 业绩增长 净利润增长 盈利增长 同比增长 大涨 涨停 突破 获批 买入".split())
+BAD = set("预亏 预减 减持 违约 处罚 立案 下调 亏损 同比下降 同比下滑 不及预期 大跌 跌停 破产 减值 终止 诉讼 卖出".split())
+EVENT = re.compile(r"(未能|没有|不会|并未|未|无|不)?(" + "|".join(sorted(GOOD | BAD, key=len, reverse=True)) + ")")
+
+
+def polarity(item):
+    hits = {}
+    for part, weight in [(item["title"], 2), ((item.get("full_content") or item.get("clean_content") or "")[:600], 1)]:
+        for neg, term in EVENT.findall(part):
+            if not neg:
+                hits.setdefault(term, weight if term in GOOD else -weight)
+    return max(-3, min(3, sum(hits.values()))), list(hits)
+
+
+def aligned_report(bars, items, now=None):
+    now = now or datetime.now(CN)
+    bars = [b for b in bars if b["time"][:10] < now.date().isoformat() or
+            (b["time"][:10] == now.date().isoformat() and now.hour >= 15)][-21:]
+    days = [b["time"][:10] for b in bars]
+    groups = {}
+    for item in items:
+        try:
+            stamp = datetime.fromisoformat(item["published_at"].replace("/", "-"))
+        except (ValueError, TypeError):
+            continue
+        if stamp.tzinfo:
+            stamp = stamp.astimezone(CN).replace(tzinfo=None)
+        date = stamp.date().isoformat()
+        locate = bisect_left if 0 < stamp.hour*60 + stamp.minute < 900 else bisect_right
+        i = locate(days, date)
+        if not 0 < i < len(days) or date < days[0]:
+            continue
+        score, hits = polarity(item)
+        groups.setdefault(i, []).append(dict(title=item["title"], url=item["url"],
+            published=item["published_at"], score=score, hits=hits))
+    rows = []
+    for i in sorted(groups, reverse=True):
+        events = groups[i]
+        sentiment = round(100 * sum(e["score"] for e in events)/(3*len(events)), 1)
+        change = round(100*(bars[i]["close"]/bars[i-1]["close"]-1), 2)
+        ma = bars[i].get("ma5")
+        gap = round(100*(bars[i]["close"]/ma-1), 2) if ma else None
+        rows.append(dict(day=days[i], sentiment=sentiment, change=change, gap=gap, events=events))
+    for row in rows:
+        row["revision"] = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+    result = dict(mock=False, rows=rows, end=days[-1] if days else None)
+    if not rows:
+        return dict(result, summary="近 20 个交易日暂无可配对的资讯与已收盘日线。待下一交易日收盘或补充资讯后再查看。")
+    last = rows[0]
+    s, c, g = last["sentiment"], last["change"], last["gap"]
+    tone = "偏正面" if s > 0 else "偏负面" if s < 0 else "无明确方向"
+    match = "文本与当日涨跌同向" if s*c > 0 else "文本与当日涨跌背离" if s*c < 0 else "方向证据不足"
+    trend = f"收盘较 MA5 {g:+.2f}%" if g is not None else "MA5 暂缺"
+    result["summary"] = f"{last['day']} · 最近匹配日共 {len(last['events'])} 条资讯，情绪{tone}（{s:+.1f}）。个股当日涨跌 {c:+.2f}%，{trend}。{match}。"
+    return result
+
+
+def report(code, history):
+    with intel.closing(intel._connect()) as conn:
+        items = conn.execute("""SELECT title,url,published_at,substr(full_content,1,600) AS full_content,
+            substr(clean_content,1,600) AS clean_content FROM stock_intel WHERE stock_code=?
+            ORDER BY published_at DESC,id DESC LIMIT 500""", (code,)).fetchall()
+    return dict(aligned_report(history["items"], map(dict, items)), source=history["source"])
