@@ -9,19 +9,20 @@ import re
 import os
 import sys
 import socket
+import sqlite3
 from time import monotonic
 from concurrent.futures import ThreadPoolExecutor
 if __package__:
     from .intel import fetch_eastmoney, detail_items, ingest_detail
     from .intel import ingest as ingest_intel, list_items as list_intel, lookup_a_share, initialize_storage, storage_status, enrich_stored
     from .scheduler import start as start_intel_scheduler, status as intel_scheduler_status
-    from .intel_jobs import jobs as intel_jobs, QueueFull
+    from .intel_jobs import jobs as intel_jobs, JobStorageUnavailable, QueueFull
     from . import market_data, catalog, research, scanner, debate
 else:
     from intel import fetch_eastmoney, detail_items, ingest_detail
     from intel import ingest as ingest_intel, list_items as list_intel, lookup_a_share, initialize_storage, storage_status, enrich_stored
     from scheduler import start as start_intel_scheduler, status as intel_scheduler_status
-    from intel_jobs import jobs as intel_jobs, QueueFull
+    from intel_jobs import jobs as intel_jobs, JobStorageUnavailable, QueueFull
     import market_data
     import catalog
     import research
@@ -261,6 +262,8 @@ class Handler(BaseHTTPRequestHandler):
                     if resource == "quote":
                         payload = market_data.quote(symbol)
                     elif resource == "report":
+                        if not storage_status()["ready"]:
+                            return self.storage_unavailable()
                         code = market_data.identity(symbol)["code"]
                         payload = research.report(code, market_data.history(code))
                     elif resource == "history":
@@ -379,20 +382,31 @@ class Handler(BaseHTTPRequestHandler):
             code = market_data.identity(symbol)["code"]
         except (ValueError, TypeError):
             return self.send_json({"error":{"message":"请输入有效 A 股代码"}}, 400)
-        items = detail_items(code)
+        try:
+            items = detail_items(code)
+        except (sqlite3.Error, OSError):
+            return self.send_json({"error":{"code":"INTEL_STORAGE_UNAVAILABLE","message":"暂时无法读取已存资讯，请稍后重试"}},503)
         if not refresh:
             return self.send_json({"items":items})
         try:
             job = intel_jobs.submit(code, ingest_detail, kind="detail", reuse_seconds=900)
             if job.get("cached"):
-                items = detail_items(code)
+                try:
+                    items = detail_items(code)
+                except (sqlite3.Error, OSError):
+                    pass
             return self.send_json({"items":items,"job":job}, 200 if job.get("cached") else 202)
         except QueueFull:
             return self.send_json({"items":items,"error":{"message":"抓取队列已满，请稍后刷新"}},429)
+        except JobStorageUnavailable as exc:
+            return self.job_storage_unavailable(exc, items=items)
 
     def storage_unavailable(self):
         return self.send_json({"error":{"code":"STORAGE_UNAVAILABLE",
             "message":"资讯库未连接，请在 Railway 为后端挂载 /data 持久卷后重新部署。"}},503)
+
+    def job_storage_unavailable(self, error, **payload):
+        return self.send_json({**payload, "error":{"code":"INTEL_JOB_STORAGE_UNAVAILABLE","message":str(error)}},503)
 
     def do_POST(self):
         parsed = urlparse(self.path)
@@ -419,7 +433,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error":{"code":"INVALID_JSON","message":"请求格式错误"}},400)
         if not isinstance(body, dict):
             return self.send_json({"error":{"code":"INVALID_BODY","message":"请求正文必须是 JSON 对象"}},400)
-        if (path.startswith("/api/intel") or path == "/api/v2/research/chat") and not storage_status()["ready"]:
+        if (path.startswith("/api/intel") or path in {"/api/v2/research/chat", "/api/v2/research/debate"}) and not storage_status()["ready"]:
             return self.storage_unavailable()
         if path == "/api/v2/research/debate":
             origin = self.headers.get("Origin")
@@ -451,6 +465,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error":{"code":"INVALID_ITEM","message":str(exc)}},400)
             except QueueFull as exc:
                 return self.send_json({"error":{"code":"INTEL_QUEUE_FULL","message":str(exc)}},429)
+            except JobStorageUnavailable as exc:
+                return self.job_storage_unavailable(exc)
         if path == "/api/intel/fetch":
             if not isinstance(body.get("query", ""), str):
                 return self.send_json({"error":{"code":"INVALID_QUERY","message":"查询必须是字符串"}},400)
@@ -464,6 +480,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(intel_jobs.submit(query, worker, kind="ingest_fulltext" if fulltext else "ingest"), 202)
                 except QueueFull as exc:
                     return self.send_json({"error": {"code": "INTEL_QUEUE_FULL", "message": str(exc)}}, 429)
+                except JobStorageUnavailable as exc:
+                    return self.job_storage_unavailable(exc)
             try:
                 return self.send_json(ingest_intel(query))
             except Exception as exc:

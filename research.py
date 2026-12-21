@@ -2,7 +2,8 @@
 import re
 import hashlib
 import json
-from datetime import datetime, timezone
+from bisect import bisect_left, bisect_right
+from datetime import datetime, time, timedelta, timezone
 if __package__:
     from . import intel, catalog
     from .documents import summarize
@@ -56,10 +57,8 @@ def answer(question, symbol="", samples=()):
     return {"answer":"\n\n".join(paragraphs), "sources":sources, "method":"extractive_retrieval",
             "data_status":"real" if quote or selected else "no_context", "data_source":"实时公开行情 / SQLite文献",
             "timestamp":datetime.now(timezone.utc).isoformat(timespec="seconds"), "missing_fields":missing}
-from datetime import timedelta
-from bisect import bisect_left, bisect_right
-
 CN = timezone(timedelta(hours=8))
+CLOSE = time(15)
 GOOD = set("扭亏 预增 增持 回购 中标 超预期 上调 创新高 减亏 业绩增长 净利润增长 盈利增长 同比增长 大涨 涨停 突破 获批 买入".split())
 BAD = set("预亏 预减 减持 违约 处罚 立案 下调 亏损 同比下降 同比下滑 不及预期 大跌 跌停 破产 减值 终止 诉讼 卖出".split())
 EVENT = re.compile(r"(未能|没有|不会|并未|未|无|不)?(" + "|".join(sorted(GOOD | BAD, key=len, reverse=True)) + ")")
@@ -74,32 +73,74 @@ def polarity(item):
     return max(-3, min(3, sum(hits.values()))), list(hits)
 
 
-def aligned_report(bars, items, now=None):
+def exchange_time(value):
+    if not isinstance(value, str):
+        return None
+    # Eastmoney display_time uses a colon before the milliseconds.
+    value = re.sub(r"(?<=\d{2}:\d{2}:\d{2}):(\d{3})$", r".\1", value.strip().replace("/", "-"))
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return stamp.astimezone(CN) if stamp.tzinfo else stamp.replace(tzinfo=CN)
+
+
+def publication(item):
+    published = item.get("published_at")
+    if item.get("source") in {"eastmoney_notice", "cninfo_notice"}:
+        # Recover the original timestamps for previously ingested notices too.
+        try:
+            row = json.loads(item.get("raw_content") or "{}").get("announcement") or {}
+            if item["source"] == "eastmoney_notice":
+                for field in ("display_time", "eiTime"):
+                    stamp = exchange_time(row.get(field))
+                    if stamp and stamp.time() != time.min:
+                        return stamp, stamp.isoformat(sep=" ", timespec="seconds")
+            elif row.get("announcementTime"):
+                stamp = datetime.fromtimestamp(int(row["announcementTime"]) / 1000, CN)
+                shown = stamp.isoformat(sep=" ", timespec="seconds") if stamp.time() != time.min else stamp.date().isoformat()
+                return stamp, shown
+        except (AttributeError, TypeError, ValueError, OSError, OverflowError):
+            pass
+    return exchange_time(published), published
+
+
+def closed_through(stamp):
+    return stamp.date() - timedelta(days=stamp.time() < CLOSE)
+
+
+def aligned_report(bars, items, now=None, fetched_at=None):
     now = now or datetime.now(CN)
-    bars = [b for b in bars if b["time"][:10] < now.date().isoformat() or
-            (b["time"][:10] == now.date().isoformat() and now.hour >= 15)][-21:]
+    now = now.astimezone(CN) if now.tzinfo else now.replace(tzinfo=CN)
+    cutoff = closed_through(now)
+    captured = exchange_time(fetched_at)
+    if captured:
+        cutoff = min(cutoff, closed_through(captured))
+    # A cached same-day candle fetched before the close is still provisional.
+    last_closed = cutoff.isoformat()
+    bars = [b for b in bars if b["time"][:10] <= last_closed][-21:]
     days = [b["time"][:10] for b in bars]
     groups = {}
     for item in items:
-        try:
-            stamp = datetime.fromisoformat(item["published_at"].replace("/", "-"))
-        except (ValueError, TypeError):
+        stamp, published = publication(item)
+        if stamp is None:
             continue
-        if stamp.tzinfo:
-            stamp = stamp.astimezone(CN).replace(tzinfo=None)
         date = stamp.date().isoformat()
-        locate = bisect_left if 0 < stamp.hour*60 + stamp.minute < 900 else bisect_right
+        locate = bisect_left if time.min < stamp.time() < CLOSE else bisect_right
         i = locate(days, date)
         if not 0 < i < len(days) or date < days[0]:
             continue
         score, hits = polarity(item)
         groups.setdefault(i, []).append(dict(title=item["title"], url=item["url"],
-            published=item["published_at"], score=score, hits=hits))
+            published=published, score=score, hits=hits))
     rows = []
     for i in sorted(groups, reverse=True):
         events = groups[i]
         sentiment = round(100 * sum(e["score"] for e in events)/(3*len(events)), 1)
-        change = round(100*(bars[i]["close"]/bars[i-1]["close"]-1), 2)
+        change = bars[i].get("change_percent")
+        if change is None:
+            change = 100 * (bars[i]["close"] / bars[i-1]["close"] - 1)
+        change = round(change, 2)
         ma = bars[i].get("ma5")
         gap = round(100*(bars[i]["close"]/ma-1), 2) if ma else None
         rows.append(dict(day=days[i], sentiment=sentiment, change=change, gap=gap, events=events))
@@ -119,7 +160,11 @@ def aligned_report(bars, items, now=None):
 
 def report(code, history):
     with intel.closing(intel._connect()) as conn:
-        items = conn.execute("""SELECT title,url,published_at,substr(full_content,1,600) AS full_content,
+        items = conn.execute("""SELECT title,url,published_at,source,
+            CASE WHEN source IN ('eastmoney_notice','cninfo_notice') THEN raw_content END AS raw_content,
+            substr(full_content,1,600) AS full_content,
             substr(clean_content,1,600) AS clean_content FROM stock_intel WHERE stock_code=?
             ORDER BY published_at DESC,id DESC LIMIT 500""", (code,)).fetchall()
-    return dict(aligned_report(history["items"], map(dict, items)), source=history["source"])
+    result = aligned_report(history["items"], map(dict, items), fetched_at=history.get("fetched_at"))
+    return dict(result, source=history["source"], data_as_of=result["end"],
+                fetched_at=history.get("fetched_at"), stale=history.get("stale", False))

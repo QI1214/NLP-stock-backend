@@ -299,7 +299,13 @@ def fetch_eastmoney_news(query: str, limit: int = 10):
     with _open_public_source(req, timeout=12) as response:
         payload = _parse_response(response.read())
     rows = (payload.get("result") or {}).get("cmsArticleWebOld") or []
-    code = normalize_code(query) or query.strip()[:80]
+    if not rows:
+        return []
+    try:
+        code = resolve_stock_keyword(query)
+    except Exception:
+        code = ""
+    stock_code = code or query.strip()[:80]
     results = []
     for row in rows:
         title_raw = str(row.get("title") or "").strip()
@@ -312,7 +318,7 @@ def fetch_eastmoney_news(query: str, limit: int = 10):
         url = re.sub(r"^http://", "https://", str(row.get("url") or ""))
         if not url and row.get("code"):
             url = "https://finance.eastmoney.com/a/" + str(row["code"]) + ".html"
-        results.append({"stock_code": code, "source": "eastmoney_news", "title": title,
+        results.append({"stock_code": stock_code, "source": "eastmoney_news", "title": title,
                         "raw_content": raw, "url": url or "https://so.eastmoney.com/news/s",
                         "published_at": date})
     return results

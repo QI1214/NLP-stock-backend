@@ -1,5 +1,7 @@
 """Bounded ingestion jobs with optional durable state and restart recovery."""
 import copy
+import logging
+import sqlite3
 import threading
 import time
 import uuid
@@ -12,7 +14,15 @@ else:
     import state_store
 
 
+LOGGER = logging.getLogger(__name__)
+PERSISTENCE_WARNING = "任务状态未能保存，服务重启后可能无法恢复最新进度"
+
+
 class QueueFull(RuntimeError):
+    pass
+
+
+class JobStorageUnavailable(RuntimeError):
     pass
 
 
@@ -28,27 +38,45 @@ class IntelJobs:
 
     def _save(self, job):
         job["updated_at"] = time.time()
-        if self._persistent:
+        if not self._persistent:
+            return True
+        job.pop("persistence_warning", None)
+        try:
             state_store.job_put(self._public(job), job["updated_at"])
+        except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
+            LOGGER.warning("Could not persist intelligence job %s (%s): %s",
+                           job["job_id"], job["state"], type(exc).__name__)
+            job["persistence_warning"] = PERSISTENCE_WARNING
+            return False
+        return True
 
     def restore(self, workers):
         if not self._persistent:
             return
         saved = state_store.jobs_get(time.time() - self._retention)
+        # A newer submission can exist when an older job's final write failed.
+        newest = {}
+        for job in sorted(saved, key=lambda item: (item.get("submitted_at", ""), item.get("updated_at", 0))):
+            newest[(job.get("kind", "ingest"), job["query"])] = job["job_id"]
         with self._lock:
             for job in reversed(saved):
                 job_id, query = job["job_id"], job["query"]
                 if job_id in self._jobs:
                     continue
                 kind = job.get("kind", "ingest")
+                key = (kind, query)
                 self._jobs[job_id] = job
                 if job["state"] in {"queued", "running"}:
-                    if kind not in workers:
+                    if newest[key] != job_id or key in self._active:
+                        job.update(state="failed", error={"code":"JOB_SUPERSEDED","message":"同一查询已有更新的任务"},
+                                   _finished=time.monotonic())
+                        self._save(job)
+                    elif kind not in workers:
                         job.update(state="failed", error={"code":"UNKNOWN_JOB","message":"任务类型已变更，请重新提交"}, _finished=time.monotonic())
                         self._save(job)
                     else:
                         job["state"] = "queued"
-                        self._active[(kind, query)] = job_id
+                        self._active[key] = job_id
                         self._save(job)
                         self._executor.submit(self._run, job_id, query, workers[kind])
                 else:
@@ -88,9 +116,10 @@ class IntelJobs:
             job_id = uuid.uuid4().hex
             job = {"job_id": job_id, "query": query, "state": "queued", "kind": kind,
                    "submitted_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+            if not self._save(job):
+                raise JobStorageUnavailable("暂时无法保存抓取任务，请稍后重试")
             self._jobs[job_id] = job
             self._active[key] = job_id
-            self._save(job)
             self._executor.submit(self._run, job_id, query, worker)
             return self._public(job)
 

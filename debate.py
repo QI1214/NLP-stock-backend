@@ -50,12 +50,18 @@ def run(body, ip):
     if not key:
         return reject("云端尚未配置 DeepSeek", 503)
     code, day = body.get("symbol"), body.get("day")
-    if not re.fullmatch("[0-9]{6}", str(code)) or not re.fullmatch(r"\d{4}-\d\d-\d\d", str(day)):
+    if not isinstance(code, str) or not re.fullmatch("[0-9]{6}", code):
+        return reject("代码或日期无效", 400)
+    if not isinstance(day, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
+        return reject("代码或日期无效", 400)
+    try:
+        code = market_data.identity(code)["code"]
+        datetime.strptime(day, "%Y-%m-%d")
+    except ValueError:
         return reject("代码或日期无效", 400)
     if not slots.acquire(False):
         return reject("服务繁忙，请稍后重试", 429)
     try:
-        code = market_data.identity(code)["code"]
         report = research.report(code, market_data.history(code))
         row = next((r for r in report["rows"] if r["day"] == day), None)
         if not row or body.get("revision") != row["revision"]:
