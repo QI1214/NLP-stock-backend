@@ -39,6 +39,8 @@ POST请求体上限1MB，长度/格式错误400，过大413，读取超时408。
 
 默认周期300秒，查询600519/300750；`STOCKLENS_AUTO_FETCH_INTERVAL`、`STOCKLENS_AUTO_FETCH_QUERIES`可配置，后者空字符串关闭。周期采集默认元数据；正文按需提取。采集三源并行等待45秒，正文另计。
 
+多角色辩论接口为 `POST /api/v2/research/debate`，仅按需调用 AICodeMirror Codex Responses。Railway 后端服务添加变量 `AICODEMIRROR_API_KEY`，可选 `AICODEMIRROR_MODEL`（默认 `gpt-5.3-codex`），保存并重新部署。密钥只放在后端服务变量中，不要写进前端配置或仓库。
+
 可选 `requirements-akshare.txt` + `STOCKLENS_MARKET_PROVIDER=akshare` 仅切换历史行情；默认public直连，系统代理开关 `STOCKLENS_MARKET_USE_PROXY=1`。
 
 `python storage_admin.py backup <文件>` 使用SQLite一致快照；restore需停服务且目标库不存在。Docker含全部模块和requirements，默认数据库/data/stock_intel.sqlite3，compose提供本地命名卷。未来Railway部署需实际/data卷，路径检查会阻止缺卷启动。**本轮只改本地，未创建或验证云端卷。** 完整API与测试见根目录README。
