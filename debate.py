@@ -76,6 +76,20 @@ def generate(key, role, facts, replies):
                 404: "模型或接口路径不存在",
                 429: "额度或限流限制",
             }.get(status, "上游服务暂不可用")
+            if status == 400:
+                try:
+                    error = json.loads(response.read(8192)).get("error", {})
+                    if isinstance(error, dict):
+                        diagnostic = " ".join(str(error.get(k, "")) for k in ("code", "param", "message")).lower()
+                        if any(term in diagnostic for term in ("model", "模型")):
+                            reason += "（上游指出模型配置有误）"
+                        else:
+                            parameters = [name for name in ("instructions", "reasoning", "stream", "store", "input", "tools", "include")
+                                          if re.search(r"\b" + name + r"\b", diagnostic)]
+                            if parameters:
+                                reason += "（上游提到：" + "、".join(parameters) + "）"
+                except (ValueError, TypeError, OSError, AttributeError):
+                    pass
             raise ProviderError(f"AICodeMirror Codex HTTP {status}：{reason}")
         try:
             text = read_result(response)
