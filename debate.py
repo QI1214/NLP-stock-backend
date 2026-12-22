@@ -19,6 +19,10 @@ roles = ("多头分析师，提出有证据的正面观点并承认局限",
          "独立评审，比较双方证据、分歧与缺失信息，给出审慎总结")
 
 
+class ProviderError(RuntimeError):
+    pass
+
+
 def model_name():
     return os.getenv("AICODEMIRROR_MODEL", "").strip() or "gpt-5.3-codex"
 
@@ -37,7 +41,7 @@ def read_result(response):
         elif line.startswith(b"data:"):
             event = json.loads(line[5:])
             if event.get("type") in ("error", "response.failed", "response.incomplete"):
-                raise RuntimeError("Codex failed")
+                raise ProviderError("AICodeMirror Codex 返回失败或不完整的流式响应")
             if event.get("type") != "response.completed":
                 continue
             data = event["response"]
@@ -47,7 +51,7 @@ def read_result(response):
             break
         return "".join(part["text"] for item in data["output"] if item.get("type") == "message"
                        for part in item["content"] if part.get("type") == "output_text").strip()
-    raise ValueError("Incomplete Codex response")
+    raise ProviderError("AICodeMirror Codex 响应提前结束")
 
 
 def generate(key, role, facts, replies):
@@ -63,10 +67,22 @@ def generate(key, role, facts, replies):
                      {"Authorization":"Bearer "+key, "Content-Type":"application/json", "Accept":"text/event-stream"})
         response = conn.getresponse()
         if response.status != 200:
-            raise RuntimeError("provider unavailable")
-        text = read_result(response)
+            status = response.status
+            reason = {
+                400: "请求参数或模型名称不受支持",
+                401: "API Key 未通过认证",
+                402: "账户余额或额度不足",
+                403: "模型或接口访问权限不足",
+                404: "模型或接口路径不存在",
+                429: "额度或限流限制",
+            }.get(status, "上游服务暂不可用")
+            raise ProviderError(f"AICodeMirror Codex HTTP {status}：{reason}")
+        try:
+            text = read_result(response)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ProviderError("AICodeMirror Codex 响应格式异常") from exc
         if not text or len(text)>1200 or key in text:
-            raise ValueError("invalid response")
+            raise ProviderError("AICodeMirror Codex 输出为空或格式不符合要求")
         return text
     finally:
         conn.close()
@@ -98,6 +114,10 @@ def run(body, ip):
         if not row or body.get("revision") != row["revision"]:
             return reject("证据已更新，请刷新行情", 409)
         return reserve_and_run(key, ip, code, row)
+    except ProviderError as exc:
+        return reject(str(exc), 502)
+    except (TimeoutError, OSError, http.client.HTTPException):
+        return reject("AICodeMirror Codex 网络连接或读取超时，请稍后重试", 502)
     except Exception:
         return reject("云端分析暂不可用，请稍后重试", 502)
     finally:
