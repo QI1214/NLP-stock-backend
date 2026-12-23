@@ -39,7 +39,7 @@ POST请求体上限1MB，长度/格式错误400，过大413，读取超时408。
 
 默认周期300秒，查询600519/300750；`STOCKLENS_AUTO_FETCH_INTERVAL`、`STOCKLENS_AUTO_FETCH_QUERIES`可配置，后者空字符串关闭。周期采集默认元数据；正文按需提取。采集三源并行等待45秒，正文另计。
 
-多角色辩论接口为 `POST /api/v2/research/debate`，仅按需调用 AICodeMirror Codex Responses。Railway 后端服务添加变量 `AICODEMIRROR_API_KEY`，可选 `AICODEMIRROR_MODEL`（默认 `gpt-5.3-codex`），保存并重新部署。密钥只放在后端服务变量中，不要写进前端配置或仓库。
+多角色辩论接口为 `POST /api/v2/research/debate`，仅按需调用 DeepSeek Chat Completions。Railway 后端服务添加变量 `DEEPSEEK_API_KEY`，可选 `DEEPSEEK_MODEL`（默认 `deepseek-chat`）和 `DEEPSEEK_API_BASE`（默认 `https://api.deepseek.com`），保存并重新部署。密钥只放在后端服务变量中，不要写进前端配置或仓库。
 
 可选 `requirements-akshare.txt` + `STOCKLENS_MARKET_PROVIDER=akshare` 仅切换历史行情；默认public直连，系统代理开关 `STOCKLENS_MARKET_USE_PROXY=1`。
 
