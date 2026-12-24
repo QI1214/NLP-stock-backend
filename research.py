@@ -66,7 +66,8 @@ EVENT = re.compile(r"(未能|没有|不会|并未|未|无|不)?(" + "|".join(sor
 
 def polarity(item):
     hits = {}
-    for part, weight in [(item["title"], 2), ((item.get("full_content") or item.get("clean_content") or "")[:600], 1)]:
+    headline = "" if item.get("context_only") else item["title"]
+    for part, weight in [(headline, 2), ((item.get("full_content") or item.get("clean_content") or "")[:600], 1)]:
         for neg, term in EVENT.findall(part):
             if not neg:
                 hits.setdefault(term, weight if term in GOOD else -weight)
@@ -167,17 +168,44 @@ def aligned_report(bars, items, now=None, fetched_at=None):
     return result
 
 
+def company_items(items, code, name, *, titles_only=False):
+    """Keep market roundups in the feed without assigning another firm's sentiment."""
+    terms = [code]
+    short = re.sub(r"-[UWVD]+$", "", re.sub(r"\s", "", name or ""))
+    if len(short) >= 2:
+        terms.append(short)
+
+    def mentions(text):
+        text = re.sub(r"\s", "", text)
+        return any(term in text for term in terms)
+
+    for item in items:
+        if item.get("source") != "eastmoney_news":
+            yield item
+            continue
+        direct = mentions(item["title"])
+        if titles_only:
+            if direct:
+                yield item
+            continue
+        body = item.get("full_content") or item.get("clean_content") or ""
+        focus = [s for s in re.split(r"[。！？；\n]", body) if mentions(s)]
+        if direct or focus:
+            yield dict(item, full_content="。".join(focus), clean_content="", context_only=not direct)
+
+
 def report_items(code):
     with intel.closing(intel._connect()) as conn:
         items = conn.execute("""SELECT title,url,published_at,source,
             CASE WHEN source IN ('eastmoney_notice','cninfo_notice') THEN raw_content END AS raw_content,
             substr(full_content,1,600) AS full_content,
-            substr(clean_content,1,600) AS clean_content FROM stock_intel WHERE stock_code=?
+            substr(clean_content,1,600) AS clean_content FROM visible_intel WHERE stock_code=?
             ORDER BY published_at DESC,id DESC LIMIT 500""", (code,)).fetchall()
     return [dict(item) for item in items]
 
 
 def report(code, history):
-    result = aligned_report(history["items"], report_items(code), fetched_at=history.get("fetched_at"))
+    items = company_items(report_items(code), code, history.get("name"))
+    result = aligned_report(history["items"], items, fetched_at=history.get("fetched_at"))
     return dict(result, source=history["source"], data_as_of=result["end"],
                 fetched_at=history.get("fetched_at"), stale=history.get("stale", False))

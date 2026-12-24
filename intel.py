@@ -108,6 +108,7 @@ def _connect():
       clean_content TEXT NOT NULL, url TEXT NOT NULL, content_hash TEXT NOT NULL UNIQUE,
       published_at TEXT NOT NULL, fetched_at TEXT NOT NULL)""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_stock_intel_code_date ON stock_intel(stock_code, published_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_intel_document ON stock_intel(stock_code, url)")
     columns = {row[1] for row in conn.execute("PRAGMA table_info(stock_intel)")}
     for column in ("full_content", "summary", "text_status", "text_error", "content_fetched_at"):
         if column not in columns:
@@ -120,6 +121,13 @@ def _connect():
       query TEXT NOT NULL, intel_id INTEGER NOT NULL REFERENCES stock_intel(id) ON DELETE CASCADE,
       fetched_at TEXT NOT NULL, PRIMARY KEY(query, intel_id))""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_intel_queries_item ON intel_queries(intel_id)")
+    # Retain all archived IDs and query links. Prefer the richest copy of an article.
+    conn.execute("""CREATE VIEW IF NOT EXISTS visible_intel AS
+        SELECT s.* FROM stock_intel s
+        WHERE s.url NOT LIKE '%.html' AND s.url NOT LIKE '%.pdf'
+           OR s.id=(SELECT d.id FROM stock_intel d
+                    WHERE d.stock_code=s.stock_code AND d.url=s.url
+                    ORDER BY (d.text_status='full_text') DESC, length(d.full_content) DESC, d.id LIMIT 1)""")
     conn.execute("CREATE TABLE IF NOT EXISTS stocklens_schema (name TEXT PRIMARY KEY)")
     if not conn.execute("SELECT 1 FROM stocklens_schema WHERE name='query-associations-v1'").fetchone():
         conn.execute("INSERT OR IGNORE INTO intel_queries SELECT query,id,fetched_at FROM stock_intel")
@@ -345,7 +353,7 @@ def fetch_eastmoney_research(query: str, limit: int = 10):
     for row in payload.get("data") or []:
         title = str(row.get("title") or "").strip()
         stock_code = str(row.get("stockCode") or code)
-        if not title or not re.fullmatch(r"\d{6}", stock_code):
+        if not title or stock_code != code or not re.fullmatch(r"\d{6}", stock_code):
             continue
         raw = json.dumps({"title": title, "research_report": row}, ensure_ascii=False)
         published = str(row.get("publishDate") or "")[:16] or ""
@@ -356,17 +364,34 @@ def fetch_eastmoney_research(query: str, limit: int = 10):
     return results
 
 
+def article_dates(row):
+    item = dict(row)
+    if item.get("source") == "eastmoney_research":
+        # Accept an isolated date line in the PDF header, never a chart or period in the title.
+        header = (item.get("full_content") or item.pop("header", "") or "")[:600]
+        match = re.search(r"(?m)^[ \t]*(20\d\d)\s*[年./-]\s*(\d{1,2})\s*[月./-]\s*(\d{1,2})\s*日?[ \t\r]*$", header)
+        if match:
+            try:
+                date = datetime(*map(int, match.groups())).date().isoformat()
+                if date <= item["published_at"][:10]:
+                    item["report_date"] = date
+            except ValueError:
+                pass
+    item.pop("header", None)
+    return item
+
+
 def detail_items(code):
     with closing(_connect()) as conn:
         rows = conn.execute("""
-            SELECT title, source, published_at, url, text_status FROM (
-                SELECT title, source, published_at, url, text_status, id,
+            SELECT title, source, published_at, url, text_status, header FROM (
+                SELECT title, source, published_at, url, text_status, id, substr(full_content,1,600) AS header,
                        ROW_NUMBER() OVER (PARTITION BY CASE WHEN source LIKE '%notice' THEN 'notice' ELSE source END
                                           ORDER BY published_at DESC, id DESC) AS position
-                FROM stock_intel WHERE stock_code=?
+                FROM visible_intel WHERE stock_code=?
             ) WHERE position<=5 ORDER BY published_at DESC, id DESC
         """, (code,)).fetchall()
-    return [dict(row) for row in rows]
+    return [article_dates(row) for row in rows]
 
 
 def ingest_detail(code):
@@ -406,7 +431,7 @@ def ingest(query: str, limit: int = 20, enrich=False, missing_only=False):
         if missing_only:
             with closing(_connect()) as conn:
                 existing = {row[0] for row in conn.execute(
-                    "SELECT url FROM stock_intel WHERE stock_code=? AND full_content<>''", (query,))}
+                    "SELECT url FROM stock_intel WHERE stock_code=? AND full_content<>'' AND text_error NOT LIKE '正文超过80页%'", (query,))}
             selected = [item for item in items if item.get("url") not in existing]
         with ThreadPoolExecutor(max_workers=3) as pool:
             futures = [(item, pool.submit(extract, item)) for item in selected]
@@ -420,9 +445,15 @@ def ingest(query: str, limit: int = 20, enrich=False, missing_only=False):
     inserted = 0
     with closing(_connect()) as conn:
         with conn:
+            conn.execute("BEGIN IMMEDIATE")
             for item in items:
                 item["clean_content"] = clean_text(item["raw_content"])
                 digest = hashlib.sha256((item["stock_code"] + "|" + item["title"].strip() + "|" + item["published_at"][:10]).encode("utf-8")).hexdigest()
+                if item["url"].lower().endswith((".html", ".pdf")):
+                    previous = conn.execute("SELECT content_hash FROM visible_intel WHERE stock_code=? AND url=?",
+                                            (item["stock_code"], item["url"])).fetchone()
+                    if previous:
+                        digest = previous[0]
                 cur = conn.execute("""INSERT OR IGNORE INTO stock_intel
                   (stock_code,query,source,title,raw_content,clean_content,url,content_hash,published_at,fetched_at)
                   VALUES(?,?,?,?,?,?,?,?,?,?)""", (item["stock_code"], query, item["source"], item["title"], item["raw_content"],
@@ -458,6 +489,9 @@ def enrich_stored(item_id):
     if row is None:
         raise ValueError("资讯不存在")
     result = extract(dict(row))
+    if row["full_content"] and (not result.get("full_content") or
+            (result["text_status"] == "partial_text" and len(row["full_content"]) >= len(result["full_content"]))):
+        return {"id":int(item_id), "text_status":row["text_status"], "characters":len(row["full_content"])}
     with closing(_connect()) as conn:
         with conn:
             conn.execute("UPDATE stock_intel SET full_content=?,summary=?,text_status=?,text_error=?,content_fetched_at=? WHERE id=?",
@@ -556,9 +590,9 @@ def list_items(query="", source="all", sort="time", limit=100):
     order = "fetched_at DESC, id DESC" if sort == "time" else "published_at DESC, id DESC"
     with closing(_connect()) as conn:
         row_limit = max(1, min(limit, 200)) if sort == "time" else 5000
-        rows = conn.execute(f"SELECT * FROM stock_intel{where} ORDER BY {order} LIMIT ?", (*params, row_limit)).fetchall()
-        total = conn.execute(f"SELECT COUNT(*) FROM stock_intel{where}", params).fetchone()[0]
-    items = [dict(row) for row in rows]
+        rows = conn.execute(f"SELECT * FROM visible_intel AS stock_intel{where} ORDER BY {order} LIMIT ?", (*params, row_limit)).fetchall()
+        total = conn.execute(f"SELECT COUNT(*) FROM visible_intel AS stock_intel{where}", params).fetchone()[0]
+    items = [article_dates(row) for row in rows]
     if sort in {"relevance", "hot"}:
         for item in items:
             item["rank_score"] = _rank_score(item, query, sort)

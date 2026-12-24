@@ -17,7 +17,7 @@ import time
 import unicodedata
 from html.parser import HTMLParser
 from urllib.error import HTTPError
-from weakref import WeakValueDictionary
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, ROUND_HALF_UP
@@ -28,7 +28,7 @@ SHANGHAI = timezone(timedelta(hours=8))
 _cache = {}
 _failures = {}
 _lock = threading.Lock()
-_key_locks = WeakValueDictionary()
+_key_locks = {}
 _persistent = False
 
 
@@ -78,7 +78,7 @@ def number(value, default=None):
 
 def _request(url, params=None, encoding="utf-8", timeout=8):
     if params:
-        url += "?" + urlencode(params, safe="," if "/fflow/" in url else "")
+        url += "?" + urlencode(params, safe=",")
     request = Request(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://quote.eastmoney.com/"})
     # Explicit setting, scoped to this request. Never mutate process proxy settings.
     handlers = [] if os.environ.get("STOCKLENS_MARKET_USE_PROXY") == "1" else [ProxyHandler({})]
@@ -104,7 +104,25 @@ def _remember(key, stamp, payload):
     _cache[key] = (stamp, copy.deepcopy(payload))
 
 
-def cached(key, ttl, loader):
+@contextmanager
+def _loading(key):
+    # Count both holders and waiters. Exception tracebacks can outlive a request.
+    with _lock:
+        lock, count = _key_locks.get(key, (threading.Lock(), 0))
+        _key_locks[key] = (lock, count + 1)
+    try:
+        with lock:
+            yield
+    finally:
+        with _lock:
+            remaining = _key_locks[key][1] - 1
+            if remaining:
+                _key_locks[key] = (lock, remaining)
+            else:
+                del _key_locks[key]
+
+
+def cached(key, ttl, loader, *, max_age=86400):
     storage_warning = None
     if _persistent:
         if __package__:
@@ -130,8 +148,7 @@ def cached(key, ttl, loader):
         entry = _cache.get(key)
         if entry and time.monotonic() - entry[0] < ttl:
             return copy.deepcopy(entry[1])
-        key_lock = _key_locks.setdefault(key, threading.Lock())
-    with key_lock:
+    with _loading(key):
         with _lock:
             entry = _cache.get(key)
             failure = _failures.get(key)
@@ -139,7 +156,7 @@ def cached(key, ttl, loader):
             return copy.deepcopy(entry[1])
 
         def unavailable(error_name, retry_after):
-            if entry and time.monotonic() - entry[0] < 86400:
+            if entry and time.monotonic() - entry[0] < max_age:
                 result = copy.deepcopy(entry[1])
                 result.update(stale=True, warning="数据源暂不可用，显示上次成功获取的真实数据",
                               refresh_error=error_name, retry_after=retry_after)
@@ -176,23 +193,64 @@ def cached(key, ttl, loader):
         return result
 
 
+def tx_shares(tx, volume):
+    # Tencent quotes and K-lines already use shares on STAR, lots elsewhere.
+    if volume is None or volume < 0:
+        return None
+    return round(volume * (1 if tx.startswith("sh68") else 100))
+
+
+def financials(symbol):
+    code = identity(symbol)["code"]
+    def load():
+        payload = json.loads(_request("https://datacenter-web.eastmoney.com/api/data/v1/get", {
+            "reportName": "RPT_LICO_FN_CPD", "columns": "ALL",
+            "filter": f'(SECURITY_CODE="{code}")', "pageSize": 4,
+            "sortColumns": "REPORTDATE", "sortTypes": -1}, timeout=3))
+        today = now()[:10]
+        for row in (payload.get("result") or {}).get("data") or []:
+            period = str(row.get("REPORTDATE") or "")[:10]
+            disclosed = str(row.get("NOTICE_DATE") or "")[:10]
+            if row.get("SECURITY_CODE") != code or not period or not period <= disclosed <= today:
+                continue
+            return {"report_date": period, "disclosed": disclosed, "source": "东方财富业绩报表",
+                    "eps": number(row.get("BASIC_EPS")), "roe": number(row.get("WEIGHTAVG_ROE")),
+                    "revenue_growth": number(row.get("YSTZ"))}
+        raise DataUnavailable("暂无已披露的财报")
+    return cached(("financials", code), 21600, load)
+
+
+def with_financials(stock):
+    try:
+        data = financials(stock["symbol"])
+    except DataUnavailable:
+        return {**stock, "financial_warning": "财报暂未获取"}
+    return {**stock, **{key: data[key] for key in ("eps", "roe", "revenue_growth")},
+            "financial_date": data["report_date"], "financial_disclosed": data["disclosed"],
+            "financial_source": data["source"], "financial_stale": data["stale"]}
+
+
 def quote(symbol):
     ident = identity(symbol)
     def load():
         text = _request("https://qt.gtimg.cn/", {"q": ident["tx"]}, "gb18030")
         fields = text.split('"')[1].split("~")
-        if len(fields) < 47 or not number(fields[3]):
+        if len(fields) < 47 or not number(fields[3]) or (re.fullmatch(r"\d{6}", fields[2]) and fields[2] != ident["code"]):
             raise DataUnavailable("没有可用报价")
+        detail = fields[35].split("/")
+        amount = number(detail[2]) if len(detail) == 3 else None
+        if amount is None and number(fields[37]) is not None:
+            amount = round(float(fields[37]) * 10000, 2)
         stamp = datetime.strptime(fields[30], "%Y%m%d%H%M%S").replace(tzinfo=SHANGHAI).isoformat()
         limit_up = number(fields[47]) if len(fields) > 48 else None
         limit_down = number(fields[48]) if len(fields) > 48 else None
         price = number(fields[3])
         limit_status = "涨停" if limit_up and abs(price - limit_up) <= .005 else "跌停" if limit_down and abs(price - limit_down) <= .005 else None
         return {**ident, "name": fields[1], "price": number(fields[3]), "previous_close": number(fields[4]),
-                "open": number(fields[5]), "volume": number(fields[6], 0) * 100,
+                "open": number(fields[5]), "volume": tx_shares(ident["tx"], number(fields[6])),
                 "change": number(fields[31]), "change_percent": number(fields[32]),
                 "high": number(fields[33]), "low": number(fields[34]),
-                "amount": number(fields[37], 0) * 10000, "turnover_rate": number(fields[38]),
+                "amount": amount, "turnover_rate": number(fields[38]),
                 "pe_ratio": number(fields[39]), "market_cap": number(fields[45], 0) * 1e8,
                 "pb_ratio": number(fields[46]), "currency": "CNY", "data_as_of": stamp,
                 "limit_up": limit_up, "limit_down": limit_down, "limit_status": limit_status,
@@ -202,7 +260,7 @@ def quote(symbol):
         from .trading_status import annotate
     else:
         from trading_status import annotate
-    return annotate(cached(("quote", ident["code"]), 10, load), lookup=True)
+    return annotate(cached(("quote_v2", ident["code"]), 10, load, max_age=600), lookup=True)
 
 
 def parse_em_bars(lines):
@@ -238,13 +296,15 @@ def em_history(secid, period="day", adjust="none", count=440):
     else:
         payload = _json("https://push2his.eastmoney.com/api/qt/stock/kline/get", params).get("data") or {}
         bars = parse_em_bars(payload.get("klines") or [])
+    if payload.get("code") and str(payload["code"]) != secid.split(".")[-1]:
+        raise DataUnavailable("行情代码不匹配")
     if not bars:
         raise DataUnavailable("没有可用 K 线，请检查股票代码或停牌状态")
     return bars, payload.get("name", ""), "东方财富公开行情"
 
 
 def tx_history(ident, period, adjust, count):
-    if period == "1" or (period != "day" and adjust != "none"):
+    if period != "day" and adjust != "none":
         raise DataUnavailable("备用源不支持此周期/复权组合")
     if period == "day":
         adj = "" if adjust == "none" else adjust
@@ -261,14 +321,32 @@ def tx_history(ident, period, adjust, count):
     for row in rows:
         t = row[0] if period == "day" else datetime.strptime(row[0], "%Y%m%d%H%M").strftime("%Y-%m-%d %H:%M")
         o, c, h, low, v = [number(x) for x in row[1:6]]
-        if None in (o, c, h, low, v) or min(o, c, h, low) <= 0 or v < 0:
+        if (None in (o, c, h, low, v) or min(o, c, h, low) <= 0 or v < 0
+                or not low <= min(o, c) <= max(o, c) <= h):
             continue
         bars.append({"time": t, "open": o, "close": c, "high": h, "low": low,
-                     "volume": v * 100, "amount": None, "change_percent": None, "turnover_rate": None})
+                     "volume": tx_shares(ident["tx"], v), "amount": None, "change_percent": None, "turnover_rate": None})
     if not bars:
         raise DataUnavailable("备用源没有数据")
     qt = (payload.get("qt") or {}).get(ident["tx"], [])
     return sorted(bars, key=lambda b: b["time"]), qt[1] if len(qt) > 1 else "", "腾讯证券公开行情（备用源）"
+
+
+def sina_minutes(ident, period, count):
+    rows = json.loads(_request("https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData",
+                     {"symbol": ident["tx"], "scale": period, "ma": "no", "datalen": count}, timeout=4))
+    bars = {}
+    for row in rows or []:
+        t = datetime.strptime(row["day"], "%Y-%m-%d %H:%M:%S").strftime("%Y-%m-%d %H:%M")
+        o, c, h, low, v = (number(row.get(k)) for k in ("open", "close", "high", "low", "volume"))
+        if (None in (o, c, h, low, v) or v < 0 or
+                not 0 < low <= min(o, c) <= max(o, c) <= h):
+            continue
+        bars[t] = dict(time=t, open=o, close=c, high=h, low=low, volume=v,
+                       amount=number(row.get("amount")), change_percent=None, turnover_rate=None)
+    if not bars:
+        raise DataUnavailable("新浪分钟行情不可用")
+    return [bars[t] for t in sorted(bars)], "", "新浪财经分钟行情"
 
 
 def ak_history(ident, period, adjust):
@@ -373,9 +451,14 @@ def history(symbol, period="day", adjust="none", limit=320):
         else:
             try:
                 bars, name, source = em_history(ident["secid"], period, adjust, min(760, limit + 120))
-            except Exception as exc:
-                bars, name, source = tx_history(ident, period, adjust, limit + 120)
-                fallback = f"东方财富不可用（{type(exc).__name__}），已切换真实备用源"
+            except Exception:
+                try:
+                    bars, name, source = tx_history(ident, period, adjust, limit + 120)
+                except Exception:
+                    if period == "day" or adjust != "none":
+                        raise
+                    bars, name, source = sina_minutes(ident, period, limit + 120)
+                fallback = f"东方财富暂不可用，已切换备用源{source.removesuffix('（备用源）')}"
         if not name:
             try:
                 name = quote(ident["code"])["name"]
@@ -386,8 +469,10 @@ def history(symbol, period="day", adjust="none", limit=320):
                 "source": source, "fallback": fallback, "data_as_of": bars[-1]["time"],
                 "timezone": "Asia/Shanghai", "volume_unit": "股", "amount_unit": "元",
                 "indicator_parameters": {"ma": [5, 10, 20, 60], "boll": [20, 2], "macd": [12, 26, 9], "rsi": 14},
-                "signal_note": "放量为当日成交量/此前20日均量≥2；盘中日线未收盘。涨跌停按当前板块/ST状态推断，未完整覆盖历史ST变更、新股及特殊交易规则，标记仅为疑似；复权和分钟线不标涨跌停。"}
-    return cached(("history", ident["code"], period, adjust, limit, provider), 60 if period == "day" else 15, load)
+                "signal_note": ("分钟线按来源的时间区间统计，最新一根可能尚未结束。不同来源的分时价格和成交量可能有差异。" if period != "day" else
+                                "放量为当日成交量/此前20日均量≥2。盘中日线未收盘。涨跌停按当前板块和ST状态推断，标记仅为疑似，复权日线不标涨跌停。")}
+    return cached(("history_v2", ident["code"], period, adjust, limit, provider), 60 if period == "day" else 15,
+                  load, max_age=86400 if period == "day" else 300)
 
 
 def flow_snapshot(symbol):
@@ -404,6 +489,34 @@ def flow_snapshot(symbol):
     if result["stale"]:
         raise DataUnavailable("资金快照过期")
     return result
+
+
+def ths_flow(code):
+    html = _request(f"https://f10.10jqka.com.cn/{code}/funds/", timeout=4)
+    if not re.search(r"<title>[^<]*\(" + code + r"\)资金流向", html):
+        raise DataUnavailable("资金页面代码不符")
+    table = html.rpartition("历史资金数据一览")[2].partition("</table>")[0]
+    table = re.sub(r"<!--.*?-->", "", table, flags=re.S)
+    if not all(label in table for label in ("5日主力净额", "大单(主力)", "中单", "小单")):
+        raise DataUnavailable("资金表头不匹配")
+    items = {}
+    for tr in re.findall(r"<tr\b[^>]*>(.*?)</tr>", table, re.S):
+        cells = [re.sub("<[^>]*>", "", x).strip().replace(",", "")
+                 for x in re.findall(r"<td\b[^>]*>(.*?)</td>", tr, re.S)]
+        if len(cells) != 11 or not re.fullmatch(r"\d{8}", cells[0]):
+            continue
+        day = datetime.strptime(cells[0], "%Y%m%d").date().isoformat()
+        def yuan(i):
+            value = number(cells[i])
+            return round(value * 10000, 2) if value is not None else None
+        if yuan(5) is not None and day <= now()[:10]:
+            items[day] = dict(time=day, main=yuan(5), main_ratio=number(cells[6].rstrip("%")),
+                              medium=yuan(7), small=yuan(9), large=None, super_large=None)
+    if not items:
+        raise DataUnavailable("同花顺没有可用的历史资金记录")
+    return {"items": [items[d] for d in sorted(items)], "source": "同花顺历史资金",
+            "amount_unit": "元", "data_as_of": max(items), "fallback": "同花顺大单口径",
+            "note": "同花顺以大单净额统计主力资金，未单列超大单。与东方财富口径不同，当日数据可能尚未收盘。"}
 
 
 def fund_flow(symbol):
@@ -426,7 +539,22 @@ def fund_flow(symbol):
             raise DataUnavailable("资金流数据不可用")
         return {"items": items, "source": "东方财富资金流向", "amount_unit": "元", "data_as_of": items[-1]["time"],
                 "note": "主力=大单+超大单；按数据源成交单分类统计，不代表可核实的机构持仓变化"}
-    return cached(("fund", ident["code"]), 60, fetch_flow)
+    code = ident["code"]
+    try:
+        primary = cached(("fund", code), 60, fetch_flow)
+        if not primary["stale"]:
+            return primary
+    except DataUnavailable:
+        primary = None
+    try:
+        alternate = cached(("ths_flow", code), 120, lambda: ths_flow(code))
+    except DataUnavailable:
+        if primary:
+            return primary
+        raise
+    if primary and primary["data_as_of"] > alternate["data_as_of"]:
+        return primary
+    return alternate
 
 
 def boards():
@@ -590,9 +718,9 @@ def sector_history(board, limit):
         except Exception:
             result = ths_sector_history(board, limit)
             return {**result, "component_stale": result.get("stale", False)}
-        return {"items": bars, "name": name or board, "source": source,
+        return {"items": bars[-limit:], "name": name or board, "source": source,
                 "data_as_of": bars[-1]["time"]}
-    return cached(("sector", board, limit), 60, load)
+    return cached(("sector_v2", board, limit), 60, load)
 
 
 def comparison_sector(code, board, limit):
@@ -677,4 +805,4 @@ def comparison(symbol, board="", limit=320):
                 "baseline": dates[0], "source": " / ".join(dict.fromkeys(results[key]["source"].replace("（备用源）", "") for key in keys)), "data_as_of": dates[-1],
                 "note": "共同交易日起点归零；个股" + adjustment + "、沪深300" + ("及行业价格指数" if "sector" in keys else "") + "，非含分红总收益。" + (results["sector"].get("method_note", "") if "sector" in keys else ""),
                 "component_stale": any(s["stale"] for s in series)}
-    return cached(("comparison_v2", ident["code"], board, limit), 60, load)
+    return cached(("comparison_v3", ident["code"], board, limit), 60, load)

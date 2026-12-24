@@ -1,6 +1,6 @@
 """Point-in-time daily features, prequential logistic regression and matched event studies."""
 import math
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import time
 from statistics import fmean, pstdev
 
@@ -45,9 +45,10 @@ def headline_groups(days, items):
             continue
         i = research.matched_index(days, stamp)
         title = item["title"].strip()
-        if i is None or not title or (i, title) in seen:
+        key = (i, "".join(c for c in title if c.isalnum()))
+        if i is None or not key[1] or key in seen:
             continue
-        seen.add((i, title))
+        seen.add(key)
         # Only titles can be reconstructed historically. Exclude later PDF enrichment.
         score, _ = research.polarity({"title": title})
         groups[i].append((stamp, score))
@@ -101,13 +102,17 @@ class OnlineLogit:
 def evaluate(bars, groups):
     prices = OnlineLogit(5)
     fusion = OnlineLogit(9)
+    # Rolling, strictly prequential loss. Only compare days that had news.
+    advantage = deque(maxlen=60)
     records = []
     up = trained = text_days = 0
     for i in range(20, len(bars)):
         price = price_features(bars, i)
         features = price + text_features(groups, i)
         base_p = prices.probability(price)
-        p = fusion.probability(features)
+        candidate = fusion.probability(features)
+        weight = 1 / (1 + math.exp(-4 * sum(advantage))) if features[-2] else 0.0
+        p = base_p + weight * (candidate - base_p)
         # The last feature row is the forecast. Its label is never available.
         if i == len(bars)-1:
             break
@@ -120,8 +125,11 @@ def evaluate(bars, groups):
                                 correct=(p >= .5) == label,
                                 price_hit=(base_p >= .5) == label,
                                 majority_hit=(up*2 >= trained) == label,
-                                has_text=features[-2] > 0, loss=(p-label)**2))
-        fusion.learn(features, label-p, trained)
+                                has_text=features[-2] > 0, fusion_weight=round(weight, 4),
+                                loss=(p-label)**2))
+        if features[-2]:
+            advantage.append((base_p-label)**2 - (candidate-label)**2)
+        fusion.learn(features, label-candidate, trained)
         prices.learn(price, label-base_p, trained)
         up += label
         trained += 1
@@ -133,7 +141,7 @@ def evaluate(bars, groups):
     elif text_days < MIN_TEXT_DAYS:
         result["reason"] = "训练期内有资讯的交易日不足 5 天，暂不展示融合预测。"
     else:
-        result.update(probability=round(p*100, 1), recent_titles=sum(
+        result.update(probability=round(p*100, 1), fusion_weight=round(weight, 4), recent_titles=sum(
             len(groups.get(i, ())) for i in range(len(bars)-5, len(bars))))
     if records:
         test = records[-TEST_WINDOW:]
@@ -207,7 +215,7 @@ def event_studies(bars, groups, benchmark):
 
 def build(code, history):
     bars = research.closed_bars(history["items"], fetched_at=history.get("fetched_at"))
-    items = research.report_items(code)
+    items = list(research.company_items(research.report_items(code), code, history.get("name"), titles_only=True))
     try:
         announcements = market_data.cached(("forecast_headlines", code), 21600, lambda: archive(code))
     except market_data.DataUnavailable:

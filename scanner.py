@@ -2,6 +2,7 @@
 import json
 import math
 import os
+import re
 import statistics
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -56,6 +57,43 @@ def normalize(row):
             'stale':False}
 
 
+def complete_names(rows):
+    # The scanner shortens some names to four characters and drops listing flags.
+    # Fetch only compact quote identifiers/names, independently of the price snapshot.
+    candidates = [r for r in rows if r['name'].startswith(('*ST','ST','C','N')) or
+                  (len(r['name']) <= 4 and r['code'].startswith(('68','30','00')))]
+    def directory():
+        def names(batch):
+            expected = {r['tx'] for r in batch}
+            raw = market._request('https://qt.gtimg.cn/', {'q': ','.join('s_'+tx for tx in sorted(expected))},
+                                  'gb18030', timeout=3)
+            return {tx:name for tx,name,code in re.findall(r'v_s_([a-z]{2}\d{6})="[^~"]+~([^~"]+)~(\d{6})~', raw)
+                    if tx in expected and tx[2:] == code}
+        pool = ThreadPoolExecutor(max_workers=8)
+        try:
+            tasks = [pool.submit(names, candidates[i:i+150]) for i in range(0,len(candidates),150)]
+            done, _ = wait(tasks, timeout=6)
+            result = {}
+            for task in done:
+                if not task.exception():
+                    result.update(task.result())
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        if not result:
+            raise ValueError('证券全称暂不可用')
+        return {'names':result}
+    if not candidates:
+        return
+    try:
+        data = market.cached(('ticker_names',market.now()[:10]), 3600, directory)
+    except market.DataUnavailable:
+        return
+    for row in candidates:
+        name = data['names'].get(row['tx'])
+        if name and name != row['name'] and name.startswith(row['name'].replace(' ', '')):
+            row.update(short_name=row['name'], name=name, name_zh=name, name_source='腾讯证券')
+
+
 def scan():
     def load():
         count = int(request('getHQNodeStockCount', {'node':'hs_a'}))
@@ -83,9 +121,10 @@ def scan():
         end_count = int(request('getHQNodeStockCount', {'node':'hs_a'}))
         if len(unique) != count or end_count != count:
             raise ValueError('全市场分页数量发生变化或重复，请稍后刷新')
+        complete_names(list(unique.values()))
         return {'items':list(unique.values()),'total':count,'source':'新浪财经沪深京A股扫描',
                 'scope':'all_ashares','complete':True,'source_time_note':'逐股时间为源ticktime；获取时间不是交易日期，分页非原子快照'}
-    return market.cached(('ashare_scan_v2',), 60, load)
+    return market.cached(('ashare_scan_v3',), 60, load, max_age=600)
 
 
 def search(query='', sort='symbol', page=1, page_size=50, ranking=False):

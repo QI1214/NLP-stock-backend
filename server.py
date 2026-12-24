@@ -261,7 +261,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     symbol, resource = real_match.groups()
                     if resource == "quote":
-                        payload = market_data.quote(symbol)
+                        payload = market_data.with_financials(market_data.quote(symbol))
                     elif resource in {"report", "forecast"}:
                         if not storage_status()["ready"]:
                             return self.storage_unavailable()

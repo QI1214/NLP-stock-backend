@@ -14,18 +14,23 @@ def live_stock(symbol, sample=None, include_history=False):
         raise market_data.DataUnavailable("报价字段不完整")
     history = []
     if include_history:
-        try:
-            history = [bar["close"] for bar in market_data.history(symbol, limit=60)["items"]]
-        except market_data.DataUnavailable:
-            pass
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            financial = pool.submit(market_data.with_financials, quote)
+            try:
+                history = [bar["close"] for bar in market_data.history(symbol, limit=60)["items"]]
+            except market_data.DataUnavailable:
+                pass
+            quote = financial.result()
     return {"id": "CN:" + quote["code"], "symbol": quote["symbol"], "name": quote["name"],
             "name_zh": quote["name"], "market": "CN", "market_name": "A股", "currency": "CNY",
             "exchange": quote["exchange"], "industry": "A股（未分类）", "price": quote["price"],
             "change": quote["change"], "change_percent": quote["change_percent"],
             "previous_close": quote["previous_close"], "open": quote["open"], "high": quote["high"], "low": quote["low"],
             "volume": quote["volume"], "turnover": quote["amount"], "market_cap": quote["market_cap"],
-            "pe_ratio": quote["pe_ratio"], "pb_ratio": quote["pb_ratio"], "eps": None, "roe": None,
-            "revenue_growth": None, "history": history, "mock": False, "data_status": "real", "data_source": quote["source"],
+            "pe_ratio": quote["pe_ratio"], "pb_ratio": quote["pb_ratio"],
+            **{k:quote.get(k) for k in ("eps", "roe", "revenue_growth", "financial_date", "financial_disclosed",
+                                        "financial_source", "financial_stale", "financial_warning")},
+            "history": history, "mock": False, "data_status": "real", "data_source": quote["source"],
             "updated_at": quote["data_as_of"], "timestamp": quote["data_as_of"], "stale": quote["stale"],
             "fetched_at": quote.get("fetched_at"), "cache_warning": quote.get("cache_warning"),
             "warning": quote.get("warning"), "retry_after": quote.get("retry_after"),

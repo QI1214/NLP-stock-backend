@@ -14,6 +14,10 @@ def safe_url(url):
     host = (parsed.hostname or "").lower()
     if parsed.scheme != "https" or parsed.username or parsed.password or parsed.port not in (None, 443):
         raise ValueError("仅支持公开来源的HTTPS原文链接")
+    if (host == "www.caiwennews.com" and re.fullmatch(r"/article/\d+\.shtml", parsed.path) and not parsed.query
+            or host == "irnews.cfbond.com" and parsed.path == "/detail.html"
+            and re.fullmatch(r"newsid=[A-Za-z0-9%]+", parsed.query)):
+        return url
     if not (host == "eastmoney.com" or host.endswith(".eastmoney.com") or host in {"pdf.dfcfw.com", "static.cninfo.com.cn", "www.cninfo.com.cn"}):
         raise ValueError("该站点暂不支持自动正文提取，请查看原文")
     return url
@@ -28,9 +32,10 @@ def download(url):
     url = safe_url(url)
     request = Request(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://data.eastmoney.com/"})
     with build_opener(ProxyHandler({}), SafeRedirect()).open(request, timeout=10) as response:
-        data = response.read(12_000_001)
-        if len(data) > 12_000_000:
-            raise ValueError("原文超过12MB，请通过原文链接查看")
+        limit = 25_000_000 if url.lower().endswith(".pdf") else 12_000_000
+        data = response.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError(f"原文超过{limit//1000000}MB，请通过原文链接查看")
         return data, response.headers.get_content_charset() or "utf-8", response.headers.get("Content-Type", "")
 
 
@@ -43,7 +48,7 @@ class ArticleParser(HTMLParser):
         attrs = dict(attrs)
         parent = self.stack[-1] if self.stack else (None, False, False)
         identifier = (attrs.get("id", "") + " " + attrs.get("class", "")).lower()
-        capture = parent[1] or tag == "article" or any(k in identifier for k in ("contentbody", "article-body", "txtinfos", "artibody", "article-content"))
+        capture = parent[1] or tag == "article" or any(k in identifier for k in ("contentbody", "article-body", "txtinfos", "artibody", "article-content", "newscontwent"))
         ignore = parent[2] or tag in {"script", "style", "nav", "header", "footer", "noscript"}
         if tag not in {"br", "img", "hr", "meta", "link", "input", "source", "wbr", "area", "base", "embed", "param", "track"}:
             self.stack.append((tag, capture, ignore))
@@ -107,9 +112,16 @@ def extract(item):
         except ImportError as exc:
             raise RuntimeError("PDF解析依赖未安装，请安装backend/requirements.txt") from exc
         with pymupdf.open(stream=data, filetype="pdf") as pdf:
-            pages = min(len(pdf), 80)
-            text = "\n".join(pdf.load_page(i).get_text(sort=True) for i in range(pages))
-            truncated = pages < len(pdf)
+            parts = []
+            size = 0
+            for i in range(min(len(pdf), 260)):
+                part = pdf.load_page(i).get_text(sort=True)
+                parts.append(part)
+                size += len(part)
+                if size > 500000:
+                    break
+            text = "\n".join(parts)
+            truncated = len(parts) < len(pdf)
         kind = "pdf"
     else:
         parser = ArticleParser()
@@ -119,7 +131,7 @@ def extract(item):
     text = html.unescape(text).strip()
     if len(text) < 50:
         raise ValueError("未提取到足够正文，可能是扫描PDF或动态页面；请查看原文")
-    truncated = truncated or len(text) > 200000
-    return {"full_content": text[:200000], "summary": summarize(text, item["title"]),
-            "text_status": "partial_text" if truncated else "full_text", "text_error": "正文超过80页或20万字，已截取" if truncated else "",
+    truncated = truncated or len(text) > 500000
+    return {"full_content": text[:500000], "summary": summarize(text, item["title"]),
+            "text_status": "partial_text" if truncated else "full_text", "text_error": "正文超过260页或50万字，已截取" if truncated else "",
             "content_url": safe_url(url), "document_type": kind}
