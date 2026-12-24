@@ -603,10 +603,12 @@ def industry(symbol):
         return {**ident, "matched": bool(selected), "board": selected["NEW_BOARD_CODE"] if selected else None,
                 "parents": [r["BOARD_NAME"] for r in rows
                             if int(r.get("BOARD_LEVEL") or 0) < int(selected.get("BOARD_LEVEL") or 0)],
+                "parent_codes": {r["BOARD_NAME"]: r["NEW_BOARD_CODE"] for r in rows
+                                 if int(r.get("BOARD_LEVEL") or 0) < int(selected.get("BOARD_LEVEL") or 0)},
                 "name": selected["BOARD_NAME"] if selected else None,
                 "level": selected.get("BOARD_LEVEL") if selected else None,
                 "source": "东方财富公司行业分类"}
-    return cached(("industry_v2", ident["code"]), 21600, load)
+    return cached(("industry_v3", ident["code"]), 21600, load)
 
 
 def benchmark_history(limit):
@@ -723,6 +725,23 @@ def sector_history(board, limit):
     return cached(("sector_v2", board, limit), 60, load)
 
 
+def chip_index(limit):
+    # CNI 980017 is an industry reference, not an Eastmoney sub-industry series.
+    def load():
+        rows = json.loads(_request("https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData",
+                          {"symbol":"sz980017", "scale":240, "ma":"no", "datalen":limit}, timeout=4))
+        closes = {}
+        for row in rows or []:
+            day = datetime.strptime(row["day"], "%Y-%m-%d").date().isoformat()
+            if day <= now()[:10] and number(row.get("close"), 0) > 0:
+                closes[day] = float(row["close"])
+        if len(closes) < 2:
+            raise DataUnavailable("国证半导体芯片指数历史不足")
+        return {"items":[{"time":d,"close":closes[d]} for d in sorted(closes)[-limit:]],
+                "source":"新浪财经指数行情", "name":"国证半导体芯片（980017）", "data_as_of":max(closes)}
+    return cached(("cni", "980017", limit), 1800, load)
+
+
 def comparison_sector(code, board, limit):
     try:
         return sector_history(board, limit)
@@ -730,13 +749,28 @@ def comparison_sector(code, board, limit):
         classification = industry(code)
         if classification["board"] != board:
             raise
-        for parent in classification.get("parents", []):
+        parents = classification.get("parents", [])
+        for parent in parents:
+            if parent == "电子" and ("半导体" in parents or classification["name"] == "半导体"):
+                try:
+                    result = chip_index(limit)
+                except DataUnavailable:
+                    pass
+                else:
+                    return {**result, "component_stale": result.get("stale") or classification.get("stale"),
+                            "method_note": f"{classification['name']}指数暂不可用，参考国证半导体芯片指数（980017），成分及权重不同。"}
             # THS groups passenger and commercial vehicle manufacturers together.
             reference = "汽车整车" if parent == "乘用车" else parent
             try:
                 result = ths_sector_history(board, limit, reference)
             except DataUnavailable:
-                continue
+                parent_code = classification.get("parent_codes", {}).get(parent)
+                if not parent_code:
+                    continue
+                try:
+                    result = sector_history(parent_code, limit)
+                except DataUnavailable:
+                    continue
             return {**result, "component_stale": result.get("stale") or classification.get("stale"),
                     "method_note": f"细分行业{classification['name']}历史不可用，参考较宽行业指数{result['name']}，成分及权重不同。"}
         raise
@@ -805,4 +839,4 @@ def comparison(symbol, board="", limit=320):
                 "baseline": dates[0], "source": " / ".join(dict.fromkeys(results[key]["source"].replace("（备用源）", "") for key in keys)), "data_as_of": dates[-1],
                 "note": "共同交易日起点归零；个股" + adjustment + "、沪深300" + ("及行业价格指数" if "sector" in keys else "") + "，非含分红总收益。" + (results["sector"].get("method_note", "") if "sector" in keys else ""),
                 "component_stale": any(s["stale"] for s in series)}
-    return cached(("comparison_v3", ident["code"], board, limit), 60, load)
+    return cached(("comparison_v4", ident["code"], board, limit), 60, load)

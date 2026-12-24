@@ -74,6 +74,22 @@ class AuditTests(TestCase):
             scanner.complete_names(rows)
         self.assertEqual([x['name'] for x in rows], ['华润新能源','大普微-UW'])
 
+    def test_chip_reference_only_when_matching_industry_is_unavailable(self):
+        meta = dict(name='集成电路制造', board='BK1329', parents=['半导体','电子'],
+                    parent_codes={'半导体':'BK1036'})
+        rows = '[{"day":"2025-01-02","close":"100"},{"day":"2025-01-03","close":"103"}]'
+        with patch.object(market,'industry',return_value=meta), patch.object(
+                market,'sector_history',side_effect=market.DataUnavailable()), patch.object(
+                market,'ths_sector_history',side_effect=market.DataUnavailable()), patch.object(
+                market,'_request',return_value=rows) as source:
+            with self.assertRaises(market.DataUnavailable):
+                market.comparison_sector('688981','BK1575',320)
+            source.assert_not_called()
+            result = market.comparison_sector('688981','BK1329',320)
+        self.assertIn('980017',result['name'])
+        self.assertIn('参考',result['method_note'])
+        self.assertEqual(result['items'][-1]['close'],103)
+
     def test_report_date_does_not_replace_platform_time(self):
         r = intel.article_dates(dict(source='eastmoney_research',published_at='2026-11-25 00:00',
                                     header='2026 年11 月22 日\n某研报'))
