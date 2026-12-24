@@ -132,13 +132,18 @@ def search(query='', sort='symbol', page=1, page_size=50, ranking=False):
     if page < 1 or not 1 <= page_size <= 100 or sort not in {'symbol','gainers','losers'}:
         raise ValueError('分页或排序参数不正确')
     data = scan()
-    term = unicodedata.normalize('NFKC', query).strip().lower()
+    def search_text(value):
+        normalized = unicodedata.normalize('NFKC', str(value or '')).lower()
+        return ''.join(normalized.split())
+
+    term = search_text(query)
     # Accept the same exchange-qualified codes as the individual quote endpoint.
     try:
         term = market.identity(term)['symbol'].lower()
     except ValueError:
         pass
-    rows = [annotate(row, data.get('fetched_at')) for row in data['items'] if not term or any(term in row[key].lower() for key in ('symbol','name','name_zh','code'))]
+    rows = [annotate(row, data.get('fetched_at')) for row in data['items']
+            if not term or any(term in search_text(row[key]) for key in ('symbol', 'name', 'name_zh', 'code'))]
     if sort != 'symbol' and not term:
         rows = [row for row in rows if row['price'] is not None and row['change_percent'] is not None]
     if ranking:
