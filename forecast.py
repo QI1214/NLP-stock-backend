@@ -14,6 +14,7 @@ else:
 WARMUP = 80
 MIN_TEXT_DAYS = 5
 TEST_WINDOW = 120
+DECISION_MARGIN = 7.5
 
 
 def archive(code):
@@ -119,10 +120,13 @@ def evaluate(bars, groups):
         actual = change(bars, i+1)
         label = int(actual > 0)
         if trained >= WARMUP and text_days >= MIN_TEXT_DAYS and 0 < up < trained:
+            direction_decisive = abs(p - .5) * 100 >= DECISION_MARGIN
             records.append(dict(as_of=bars[i]["time"], target=bars[i+1]["time"],
                                 probability=round(p*100, 3), change=round(actual, 4),
                                 predicted_up=p >= .5, actual_up=bool(label),
                                 correct=(p >= .5) == label,
+                                direction_decisive=direction_decisive,
+                                direction_correct=(p >= .5) == label if direction_decisive else None,
                                 price_hit=(base_p >= .5) == label,
                                 majority_hit=(up*2 >= trained) == label,
                                 has_text=features[-2] > 0, fusion_weight=round(weight, 4),
@@ -147,14 +151,22 @@ def evaluate(bars, groups):
         test = records[-TEST_WINDOW:]
         def accuracy(field):
             return round(100 * fmean(r[field] for r in test), 1)
+        directional = [row for row in test if row["direction_decisive"]]
         result["backtest"] = dict(
             count=len(test), hits=sum(r["correct"] for r in test),
             start=test[0]["target"], end=test[-1]["target"],
             accuracy=accuracy("correct"), price_accuracy=accuracy("price_hit"),
             majority_accuracy=accuracy("majority_hit"),
+            decision_margin=DECISION_MARGIN, directional_count=len(directional),
+            directional_hits=sum(row["direction_correct"] for row in directional),
+            directional_accuracy=round(100 * fmean(row["direction_correct"] for row in directional), 1) if directional else None,
+            directional_coverage=round(100 * len(directional) / len(test), 1),
             text_count=sum(r["has_text"] for r in test),
             brier=round(fmean(r["loss"] for r in test), 4),
             records=test[::-1])
+    if result["probability"] is not None:
+        result["decision_margin"] = DECISION_MARGIN
+        result["direction"] = ("up" if p >= .5 else "not_up") if abs(p - .5) * 100 >= DECISION_MARGIN else "uncertain"
     return result
 
 
