@@ -1,4 +1,5 @@
 from contextlib import closing
+import json
 import tempfile
 from pathlib import Path
 from unittest import TestCase
@@ -59,6 +60,30 @@ class AuditTests(TestCase):
         self.assertIsNone(row['super_large'])
         with patch.object(market, '_request', return_value=html), self.assertRaises(market.DataUnavailable):
             market.ths_flow('002594')
+
+    def test_bse_historical_flow_accepts_bse_page_title_layout(self):
+        html = '<title>920982 资金流向 - 同花顺</title>历史资金数据一览<table>5日主力净额 大单(主力) 中单 小单'
+        html += '<tr>' + ''.join(f'<td>{value}</td>' for value in
+            ('20261223','10','1%','500','200','-61.18','-1.15%','4','2%','1','1%')) + '</tr></table>'
+        with patch.object(market, 'now', return_value='2026-12-24'), patch.object(market, '_request',
+                side_effect=[OSError('Eastmoney unavailable'), html]):
+            result = market.fund_flow('920982')
+        self.assertEqual(result['source'], '同花顺历史资金')
+        self.assertEqual(result['items'][0]['main'], -611800)
+        self.assertNotIn('net', result['items'][0])
+
+    def test_bse_flow_allows_slow_eastmoney_response(self):
+        payload = {'data': {'code': '920982', 'klines': [
+            '2026-12-23,100,20,30,40,50,1,2,3,4,5,6,7'
+        ]}}
+        seen = {}
+        def request(url, params=None, encoding='utf-8', timeout=8):
+            seen['timeout'] = timeout
+            return json.dumps(payload)
+        with patch.object(market, '_request', side_effect=request):
+            result = market.fund_flow('920982')
+        self.assertEqual(seen['timeout'], 8)
+        self.assertEqual(result['items'][0]['main'], 100)
 
     def test_financials_skip_undisclosed_and_preserve_zero(self):
         data = '{"result":{"data":[{"SECURITY_CODE":"600519","NOTICE_DATE":"2080-01-01","REPORTDATE":"2079-12-31"},' \

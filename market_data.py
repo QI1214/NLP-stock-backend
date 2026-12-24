@@ -556,7 +556,8 @@ def fund_flow(symbol):
         payload = json.loads(_request("https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get", {
             "lmt": 60, "klt": 101, "secid": ident["secid"], "ut": "b2884a393a59ad64002292a3e90d46a5",
             "fields1": "f1,f2,f3,f7",
-            "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63"}, timeout=3)).get("data") or {}
+            "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63"},
+            timeout=8 if ident["exchange"] == "BSE" else 3)).get("data") or {}
         if payload.get("code") != ident["code"]:
             raise DataUnavailable("资金代码不匹配")
         items = []
