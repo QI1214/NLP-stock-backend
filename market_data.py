@@ -349,6 +349,27 @@ def sina_minutes(ident, period, count):
     return [bars[t] for t in sorted(bars)], "", "新浪财经分钟行情"
 
 
+def sina_daily(ident, count):
+    """Read daily OHLCV from Sina when the primary BSE feed is incomplete."""
+    rows = json.loads(_request("https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData",
+                     {"symbol": ident["tx"], "scale": "240", "ma": "no", "datalen": min(count, 1000)}, timeout=4))
+    bars = {}
+    for row in rows or []:
+        day = str(row.get("day") or "")[:10]
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            continue
+        o, c, h, low, v = (number(row.get(k)) for k in ("open", "close", "high", "low", "volume"))
+        if (None in (o, c, h, low, v) or v < 0 or
+                not 0 < low <= min(o, c) <= max(o, c) <= h):
+            continue
+        bars[day] = dict(time=day, open=o, close=c, high=h, low=low,
+                         volume=v, amount=number(row.get("amount")),
+                         change_percent=None, turnover_rate=None)
+    if not bars:
+        raise DataUnavailable("新浪日线备用源没有可用数据")
+    return [bars[day] for day in sorted(bars)], "", "新浪财经日线（备用源）"
+
+
 def ak_history(ident, period, adjust):
     try:
         import akshare as ak
@@ -459,6 +480,15 @@ def history(symbol, period="day", adjust="none", limit=320):
                         raise
                     bars, name, source = sina_minutes(ident, period, limit + 120)
                 fallback = f"东方财富暂不可用，已切换备用源{source.removesuffix('（备用源）')}"
+            if (period == "day" and ident["exchange"] == "BSE" and
+                    len(bars) < min(limit, 30)):
+                try:
+                    alternative, alternative_name, alternative_source = sina_daily(ident, limit + 120)
+                    if len(alternative) > len(bars):
+                        bars, name, source = alternative, alternative_name, alternative_source
+                        fallback = "北交所主行情历史覆盖不足，已切换至新浪财经日线备用源"
+                except Exception:
+                    pass
         if not name:
             try:
                 name = quote(ident["code"])["name"]
@@ -493,7 +523,8 @@ def flow_snapshot(symbol):
 
 def ths_flow(code):
     html = _request(f"https://f10.10jqka.com.cn/{code}/funds/", timeout=4)
-    if not re.search(r"<title>[^<]*\(" + code + r"\)资金流向", html):
+    title = re.search(r"<title>([^<]*)</title>", html, re.I)
+    if not title or code not in title.group(1) or "资金流向" not in title.group(1):
         raise DataUnavailable("资金页面代码不符")
     table = html.rpartition("历史资金数据一览")[2].partition("</table>")[0]
     table = re.sub(r"<!--.*?-->", "", table, flags=re.S)

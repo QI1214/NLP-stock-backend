@@ -33,13 +33,13 @@ python server.py
 
 POST请求体上限1MB，长度/格式错误400，过大413，读取超时408。来源不可用返回502或带来源错误的部分结果；不制造替代行情。
 
+股票详情的 `POST /api/v2/research/debate` 使用 DeepSeek Chat Completions。部署时设置 `DEEPSEEK_API_KEY`，可选设置 `DEEPSEEK_MODEL`（默认 `deepseek-chat`）和 `DEEPSEEK_API_BASE`（默认 `https://api.deepseek.com`）。密钥只放在后端环境变量中。
+
 ## 本地持久化与配置
 
 资讯、查询关联、任务与缓存共用 `STOCKLENS_INTEL_DB` 指定的SQLite，默认本目录stock_intel.sqlite3。正式主进程开启磁盘缓存并恢复任务；导入模块做测试不会自动启用调度或恢复。缓存最多256项（磁盘恢复也受限），源失败允许24小时成功缓存回退并标stale。故障键最多256个，失败退避5/10/20/40秒，成功清除；并发等待者共享失败结果，避免故障源请求放大。磁盘缓存读写失败不丢弃已取得的真实行情，返回cache_warning并使用内存缓存；该次数据不保证跨重启保留。任务2并发/8在途，完成历史1小时/128条。
 
 默认周期300秒，查询600519/300750；`STOCKLENS_AUTO_FETCH_INTERVAL`、`STOCKLENS_AUTO_FETCH_QUERIES`可配置，后者空字符串关闭。周期采集默认元数据；正文按需提取。采集三源并行等待45秒，正文另计。
-
-多角色辩论接口为 `POST /api/v2/research/debate`，仅按需调用 DeepSeek Chat Completions。Railway 后端服务添加变量 `DEEPSEEK_API_KEY`，可选 `DEEPSEEK_MODEL`（默认 `deepseek-chat`）和 `DEEPSEEK_API_BASE`（默认 `https://api.deepseek.com`），保存并重新部署。密钥只放在后端服务变量中，不要写进前端配置或仓库。
 
 可选 `requirements-akshare.txt` + `STOCKLENS_MARKET_PROVIDER=akshare` 仅切换历史行情；默认public直连，系统代理开关 `STOCKLENS_MARKET_USE_PROXY=1`。
 
