@@ -109,7 +109,7 @@ def closed_through(stamp):
     return stamp.date() - timedelta(days=stamp.time() < CLOSE)
 
 
-def aligned_report(bars, items, now=None, fetched_at=None):
+def closed_bars(bars, now=None, fetched_at=None):
     now = now or datetime.now(CN)
     now = now.astimezone(CN) if now.tzinfo else now.replace(tzinfo=CN)
     cutoff = closed_through(now)
@@ -118,17 +118,26 @@ def aligned_report(bars, items, now=None, fetched_at=None):
         cutoff = min(cutoff, closed_through(captured))
     # A cached same-day candle fetched before the close is still provisional.
     last_closed = cutoff.isoformat()
-    bars = [b for b in bars if b["time"][:10] <= last_closed][-21:]
+    return [b for b in bars if b["time"][:10] <= last_closed]
+
+
+def matched_index(days, stamp):
+    date = stamp.date().isoformat()
+    locate = bisect_left if time.min < stamp.time() < CLOSE else bisect_right
+    i = locate(days, date)
+    return i if 0 < i < len(days) and date >= days[0] else None
+
+
+def aligned_report(bars, items, now=None, fetched_at=None):
+    bars = closed_bars(bars, now, fetched_at)[-21:]
     days = [b["time"][:10] for b in bars]
     groups = {}
     for item in items:
         stamp, published = publication(item)
         if stamp is None:
             continue
-        date = stamp.date().isoformat()
-        locate = bisect_left if time.min < stamp.time() < CLOSE else bisect_right
-        i = locate(days, date)
-        if not 0 < i < len(days) or date < days[0]:
+        i = matched_index(days, stamp)
+        if i is None:
             continue
         score, hits = polarity(item)
         groups.setdefault(i, []).append(dict(title=item["title"], url=item["url"],
@@ -158,13 +167,17 @@ def aligned_report(bars, items, now=None, fetched_at=None):
     return result
 
 
-def report(code, history):
+def report_items(code):
     with intel.closing(intel._connect()) as conn:
         items = conn.execute("""SELECT title,url,published_at,source,
             CASE WHEN source IN ('eastmoney_notice','cninfo_notice') THEN raw_content END AS raw_content,
             substr(full_content,1,600) AS full_content,
             substr(clean_content,1,600) AS clean_content FROM stock_intel WHERE stock_code=?
             ORDER BY published_at DESC,id DESC LIMIT 500""", (code,)).fetchall()
-    result = aligned_report(history["items"], map(dict, items), fetched_at=history.get("fetched_at"))
+    return [dict(item) for item in items]
+
+
+def report(code, history):
+    result = aligned_report(history["items"], report_items(code), fetched_at=history.get("fetched_at"))
     return dict(result, source=history["source"], data_as_of=result["end"],
                 fetched_at=history.get("fetched_at"), stale=history.get("stale", False))

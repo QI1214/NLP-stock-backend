@@ -12,6 +12,7 @@ COPY trading_status.py ./trading_status.py
 COPY documents.py ./documents.py
 COPY debate.py ./debate.py
 COPY research.py ./research.py
+COPY forecast.py ./forecast.py
 COPY state_store.py ./state_store.py
 COPY intel_jobs.py ./intel_jobs.py
 COPY storage_admin.py ./storage_admin.py

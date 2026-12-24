@@ -209,7 +209,7 @@ def resolve_stock_keyword(query: str) -> str:
     return result["code"] if result else ""
 
 
-def fetch_eastmoney(query: str, limit: int = 20):
+def fetch_eastmoney(query: str, limit: int = 20, *, page=1, timeout=12):
     """Fetch by A-share code/name from Eastmoney or by free-text keyword from CNINFO."""
     try:
         code = resolve_stock_keyword(query)
@@ -218,10 +218,10 @@ def fetch_eastmoney(query: str, limit: int = 20):
     if not code:
         return fetch_cninfo_keyword(query, limit)
     results = []
-    params = {"sr": "-1", "page_size": str(max(1, min(limit, 50))), "page_index": "1",
+    params = {"sr": "-1", "page_size": str(max(1, min(limit, 50))), "page_index": str(page),
               "ann_type": "SHA,SZA,BJA", "stock_list": code, "client_source": "web"}
     req = Request(EASTMONEY_URL + "?" + urlencode(params), headers=HEADERS)
-    with _open_public_source(req, timeout=12) as response:
+    with _open_public_source(req, timeout=timeout) as response:
         payload = _parse_response(response.read())
     data = payload.get("data") or {}
     rows = data.get("list") or data.get("announcements") or []

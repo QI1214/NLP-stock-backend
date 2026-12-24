@@ -17,7 +17,7 @@ if __package__:
     from .intel import ingest as ingest_intel, list_items as list_intel, lookup_a_share, initialize_storage, storage_status, enrich_stored
     from .scheduler import start as start_intel_scheduler, status as intel_scheduler_status
     from .intel_jobs import jobs as intel_jobs, JobStorageUnavailable, QueueFull
-    from . import market_data, catalog, research, scanner, debate
+    from . import market_data, catalog, research, scanner, debate, forecast
 else:
     from intel import fetch_eastmoney, detail_items, ingest_detail
     from intel import ingest as ingest_intel, list_items as list_intel, lookup_a_share, initialize_storage, storage_status, enrich_stored
@@ -28,6 +28,7 @@ else:
     import research
     import scanner
     import debate
+    import forecast
 
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8000"))
@@ -252,7 +253,7 @@ class Handler(BaseHTTPRequestHandler):
             if job is None:
                 return self.send_json({"error": {"code": "INTEL_JOB_NOT_FOUND", "message": "抓取任务不存在或已过期，后端可能已重启；请先查看已存数据"}}, 404)
             return self.send_json(job)
-        real_match = re.fullmatch(r"/api/v1/ashares/([^/]+)/(quote|history|fund-flow|flow-snapshot|comparison|industry|notices|report)", path)
+        real_match = re.fullmatch(r"/api/v1/ashares/([^/]+)/(quote|history|fund-flow|flow-snapshot|comparison|industry|notices|report|forecast)", path)
         if real_match or path == "/api/v1/ashares/boards":
             try:
                 if not real_match:
@@ -261,11 +262,15 @@ class Handler(BaseHTTPRequestHandler):
                     symbol, resource = real_match.groups()
                     if resource == "quote":
                         payload = market_data.quote(symbol)
-                    elif resource == "report":
+                    elif resource in {"report", "forecast"}:
                         if not storage_status()["ready"]:
                             return self.storage_unavailable()
                         code = market_data.identity(symbol)["code"]
-                        payload = research.report(code, market_data.history(code))
+                        history = market_data.history(code)
+                        if resource == "forecast":
+                            payload = forecast.build(code, history)
+                        else:
+                            payload = research.report(code, history)
                     elif resource == "history":
                         payload = market_data.history(symbol, query.get("period", ["day"])[0],
                                                       query.get("adjust", ["none"])[0], query.get("limit", ["320"])[0])
